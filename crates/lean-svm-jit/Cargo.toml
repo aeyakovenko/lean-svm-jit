@@ -75,3 +75,7 @@ required-features = ["litesvm-compat"]
 [[test]]
 name = "replay_1000_blocks"
 required-features = ["litesvm-compat"]
+
+[[test]]
+name = "system_ata_diff"
+required-features = ["litesvm-compat"]

@@ -6,7 +6,8 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::builtins::{
-    execute_builtin, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID,
+    execute_builtin_checked, is_builtin_program, ATA_PROGRAM_ELF, ATA_PROGRAM_ID, BPF_LOADER_UPGRADEABLE_ID,
+    BUILTIN_COMPUTE_UNITS, COMPUTE_BUDGET_PROGRAM_ID,
     INCINERATOR_ID, PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ELF,
     SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
     SYSVAR_RENT_ID,
@@ -285,6 +286,68 @@ fn bundled_token_2022_program(mode: JitMode) -> Arc<JitProgram> {
     .clone()
 }
 
+/// Cached compiled real mainnet Associated Token Account program (`spl_associated_token_account.so`)
+/// instances keyed by `JitMode`.
+fn bundled_ata_program(mode: JitMode) -> Arc<JitProgram> {
+    static ATA_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    static ATA_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    let slot = match mode {
+        JitMode::OnTheFly => &ATA_ONTHEFLY,
+        JitMode::Eager => &ATA_EAGER,
+    };
+    slot.get_or_init(|| {
+        let elf = parse_elf(ATA_PROGRAM_ELF)
+            .expect("bundled spl_associated_token_account.so must be valid ELF");
+        let verified = verify_loaded_elf(&elf)
+            .expect("bundled spl_associated_token_account.so must pass sBPF verification");
+        let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, mode)
+            .expect("bundled spl_associated_token_account.so must JIT-compile cleanly");
+        Arc::new(jit_prog)
+    })
+    .clone()
+}
+
+/// Base58 (Bitcoin alphabet) of a 32-byte key, as `Pubkey`'s `Display`.
+fn base58(bytes: &[u8; 32]) -> String {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut digits: Vec<u8> = Vec::with_capacity(44);
+    for &byte in bytes {
+        let mut carry = byte as u32;
+        for d in digits.iter_mut() {
+            carry += (*d as u32) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let zeros = bytes.iter().take_while(|b| **b == 0).count();
+    let mut out = String::with_capacity(zeros + digits.len());
+    out.extend(std::iter::repeat('1').take(zeros));
+    out.extend(digits.iter().rev().map(|d| ALPHABET[*d as usize] as char));
+    out
+}
+
+/// Standard base64 with padding (`BASE64_STANDARD`).
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// Core zero-dependency transaction & program execution engine (usable directly in a validator
 /// with `--no-default-features` — zero external Cargo dependencies!).
 pub struct SvmEngine {
@@ -302,6 +365,7 @@ pub struct SvmEngine {
     pub relax_post_exec_min_balance_check: bool,
     custom_spl_token: bool,
     custom_spl_token_2022: bool,
+    custom_ata: bool,
     stack_pool: Vec<Vec<u8>>,
     heap_pool: Vec<Vec<u8>>,
     input_pool: Vec<Vec<u8>>,
@@ -329,6 +393,7 @@ impl SvmEngine {
             relax_post_exec_min_balance_check: true,
             custom_spl_token: false,
             custom_spl_token_2022: false,
+            custom_ata: false,
             stack_pool: Vec::new(),
             heap_pool: Vec::new(),
             input_pool: Vec::new(),
@@ -337,6 +402,7 @@ impl SvmEngine {
         engine.sync_sysvar_accounts();
         engine.install_bundled_spl_token(engine.jit_mode);
         engine.install_bundled_spl_token_2022(engine.jit_mode);
+        engine.install_bundled_ata(engine.jit_mode);
         engine
     }
 
@@ -355,6 +421,9 @@ impl SvmEngine {
             if !self.custom_spl_token_2022 {
                 self.programs
                     .insert(SPL_TOKEN_2022_PROGRAM_ID, bundled_token_2022_program(mode));
+            }
+            if !self.custom_ata {
+                self.programs.insert(ATA_PROGRAM_ID, bundled_ata_program(mode));
             }
         }
     }
@@ -387,6 +456,25 @@ impl SvmEngine {
         prog_acc_data[4..36].copy_from_slice(&pd_hash);
         self.accounts.insert(
             SPL_TOKEN_2022_PROGRAM_ID,
+            RuntimeAccount {
+                lamports: self.rent.minimum_balance(36).max(1),
+                data: prog_acc_data.to_vec(),
+                owner: BPF_LOADER_UPGRADEABLE_ID,
+                executable: true,
+                rent_epoch: 0,
+            },
+        );
+    }
+
+    fn install_bundled_ata(&mut self, mode: JitMode) {
+        self.programs
+            .insert(ATA_PROGRAM_ID, bundled_ata_program(mode));
+        let mut prog_acc_data = [0u8; 36];
+        prog_acc_data[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let pd_hash = Sha256::hash_slices(&[b"programdata", &ATA_PROGRAM_ID]);
+        prog_acc_data[4..36].copy_from_slice(&pd_hash);
+        self.accounts.insert(
+            ATA_PROGRAM_ID,
             RuntimeAccount {
                 lamports: self.rent.minimum_balance(36).max(1),
                 data: prog_acc_data.to_vec(),
@@ -455,6 +543,8 @@ impl SvmEngine {
             self.custom_spl_token = true;
         } else if program_id == SPL_TOKEN_2022_PROGRAM_ID {
             self.custom_spl_token_2022 = true;
+        } else if program_id == ATA_PROGRAM_ID {
+            self.custom_ata = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
         // Standard BPFLoaderUpgradeable Program account (36 bytes: tag=2 + programdata pubkey)
@@ -495,6 +585,8 @@ impl SvmEngine {
             self.custom_spl_token = true;
         } else if program_id == SPL_TOKEN_2022_PROGRAM_ID {
             self.custom_spl_token_2022 = true;
+        } else if program_id == ATA_PROGRAM_ID {
+            self.custom_ata = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
         self.accounts.insert(
@@ -550,8 +642,12 @@ impl SvmEngine {
             } else {
                 None
             };
-            let cost = execute_builtin(program_id, accounts, ix_data)
-                .map_err(ExecError::from_program_return)?;
+            // Agave consumes a builtin's compute units before it runs, so failures consume them too.
+            *cu_remaining -= BUILTIN_COMPUTE_UNITS as i64;
+            if *cu_remaining < 0 {
+                return Err(ExecError::OutOfCompute);
+            }
+            execute_builtin_checked(program_id, accounts, ix_data)?;
             if let Some(pre) = pre_snap {
                 // Merge net lamport deltas and data/owner updates across duplicate positions so
                 // untouched duplicate copies can never clobber mutated earlier copies on writeback.
@@ -591,10 +687,6 @@ impl SvmEngine {
                         }
                     }
                 }
-            }
-            *cu_remaining -= cost as i64;
-            if *cu_remaining < 0 {
-                return Err(ExecError::OutOfCompute);
             }
             return Ok(());
         }
@@ -721,11 +813,10 @@ impl SvmEngine {
                     let caller_any_writable = caller_accs.iter().any(|a| a.key == pk && a.is_writable);
                     let is_pda_signer = pda_signers.contains(&pk);
                     let eff_signer = caller_any_signer || is_pda_signer;
-                    if req_signer && !eff_signer {
-                        return Err(8); // PrivilegeEscalation (signer)
-                    }
-                    if req_writable && !caller_any_writable {
-                        return Err(5); // PrivilegeEscalation (writable)
+                    if (req_signer && !eff_signer) || (req_writable && !caller_any_writable) {
+                        // Agave aborts the caller with InstructionError::PrivilegeEscalation.
+                        cpi_exec_err = Some(ExecError::RuntimeViolation("PrivilegeEscalation"));
+                        return Err(1);
                     }
                     callee_accs.push(InvokeAccount {
                         key: pk,
@@ -832,6 +923,11 @@ impl SvmEngine {
                 return Err(ExecError::HardwareTrap(trap));
             }
         };
+        // Like Agave (program-runtime vm.rs), log non-empty return data after every program run,
+        // successful or not, under the program that just ran.
+        if !return_data.1.is_empty() {
+            logs.push(format!("Program return: {} {}", base58(program_id), base64(&return_data.1)));
+        }
         let out = match exit_code {
             ExitCode::Ok => {
                 if ctx.regs[0] != 0 {

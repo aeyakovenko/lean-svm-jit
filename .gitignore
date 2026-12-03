@@ -6,3 +6,4 @@ crates/lean-svm-jit/target
 *.ilean
 *.so
 !crates/lean-svm-jit/programs/pinocchio_token_program.so
+!crates/lean-svm-jit/programs/spl_associated_token_account.so

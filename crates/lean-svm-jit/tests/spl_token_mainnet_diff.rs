@@ -992,10 +992,13 @@ fn duplicate_account_builtin_writeback_ata_and_system() {
 
     let payer_after = h.jit_svm.get_account(&payer_pk).unwrap().lamports;
     let ata_acc = h.jit_svm.get_account(&ata_pk).unwrap();
-    assert_eq!(ata_acc.lamports, TOKEN_ACC_RENT);
+    // The real ATA program funds the account with the current rent-exempt minimum for 165 bytes:
+    // (128 + 165) * 5_080 = 1_488_440 lamports (litesvm / Agave 4.3), not the legacy 2_039_280.
+    let ata_rent = 1_488_440u64;
+    assert_eq!(ata_acc.lamports, ata_rent);
     assert_eq!(
         payer_after,
-        payer_before - 5_000 - TOKEN_ACC_RENT,
+        payer_before - 5_000 - ata_rent,
         "ATA builtin with duplicate payer==wallet MUST NOT clobber payer's rent debit!"
     );
 }
