@@ -75,3 +75,7 @@ required-features = ["litesvm-compat"]
 [[test]]
 name = "replay_1000_blocks"
 required-features = ["litesvm-compat"]
+
+[[test]]
+name = "log_data_and_cpi_privileges"
+required-features = ["litesvm-compat"]

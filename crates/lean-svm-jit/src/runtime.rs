@@ -761,11 +761,11 @@ impl SvmEngine {
                     let caller_any_writable = caller_accs.iter().any(|a| a.key == pk && a.is_writable);
                     let is_pda_signer = pda_signers.contains(&pk);
                     let eff_signer = caller_any_signer || is_pda_signer;
-                    if req_signer && !eff_signer {
-                        return Err(8); // PrivilegeEscalation (signer)
-                    }
-                    if req_writable && !caller_any_writable {
-                        return Err(5); // PrivilegeEscalation (writable)
+                    // Agave `InstructionError::PrivilegeEscalation`; reported through `cpi_exec_err`, which the
+                    // abort path prefers over the code returned here.
+                    if (req_signer && !eff_signer) || (req_writable && !caller_any_writable) {
+                        cpi_exec_err = Some(ExecError::RuntimeViolation("PrivilegeEscalation"));
+                        return Err(1);
                     }
                     callee_accs.push(InvokeAccount {
                         key: pk,

@@ -276,11 +276,39 @@ fn consume_cu(ctx: &mut JitContext, cost: i64) -> bool {
     }
 }
 
-fn hex_pubkey(k: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in k {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
+/// A public key as Agave logs it (`Pubkey::to_string`): base58.
+fn base58_pubkey(k: &[u8; 32]) -> String {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut digits: Vec<u8> = Vec::with_capacity(44);
+    for &byte in k {
+        let mut carry = byte as u32;
+        for d in digits.iter_mut() {
+            carry += (*d as u32) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let zeros = k.iter().take_while(|&&b| b == 0).count();
+    let mut s = String::with_capacity(zeros + digits.len());
+    s.extend(std::iter::repeat('1').take(zeros));
+    s.extend(digits.iter().rev().map(|&d| ALPHABET[d as usize] as char));
+    s
+}
+
+/// Standard base64 with padding, as Agave's `Program data:` and `Program return:` lines use.
+fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        s.push(TABLE[(n >> 18) as usize & 63] as char);
+        s.push(TABLE[(n >> 12) as usize & 63] as char);
+        s.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
     }
     s
 }
@@ -371,7 +399,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         };
         let mut k = [0u8; 32];
         k.copy_from_slice(bytes);
-        state.logs.push(format!("Program log: {}", hex_pubkey(&k)));
+        state.logs.push(format!("Program log: {}", base58_pubkey(&k)));
         ctx.regs[0] = 0;
         return 0;
     }
@@ -389,14 +417,29 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if !consume_cu(ctx, (count as i64).saturating_mul(100)) {
             return 1;
         }
-        let mut total_bytes: i64 = 0;
-        for i in 0..count {
-            let len = u64::from_le_bytes(fields_bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as i64;
-            total_bytes = total_bytes.saturating_add(len);
-        }
+        let fields: Vec<(u64, u64)> = (0..count)
+            .map(|i| {
+                let f = &fields_bytes[i * 16..i * 16 + 16];
+                (u64::from_le_bytes(f[0..8].try_into().unwrap()), u64::from_le_bytes(f[8..16].try_into().unwrap()))
+            })
+            .collect();
+        let total_bytes = fields.iter().fold(0i64, |n, &(_, len)| n.saturating_add(len as i64));
         if !consume_cu(ctx, total_bytes) {
             return 1;
         }
+        // Agave translates every field (a field it cannot read is an access violation) and logs
+        // them as `Program data: <base64> <base64> ...` (`stable_log::program_data`); indexers read
+        // Anchor events (`emit!`) from these lines.
+        let mut line = String::from("Program data:");
+        for &(ptr, len) in &fields {
+            let Some(bytes) = translate_guest_slice(&ctx.regions, ptr, len as usize, false) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            line.push(' ');
+            line.push_str(&base64(bytes));
+        }
+        state.logs.push(line);
         ctx.regs[0] = 0;
         return 0;
     }
