@@ -1141,6 +1141,7 @@ fn assemble(num_slots: usize, items: &[JitItem], max_local_lbl: usize) -> Assemb
 /// Fast O(blk.insn_count) single-block assembler for `OnTheFly` lazy JIT:
 /// ZERO `HashMap`, ZERO `vec![None; num_slots]` allocation! Returns `(bytes, body_offset)`.
 #[cfg(all(target_arch = "x86_64", unix))]
+#[allow(dead_code)]
 fn assemble_single_block(blk_start_pc: usize, items: &[JitItem], max_local_lbl: usize) -> (Vec<u8>, usize) {
     let local_count = max_local_lbl.saturating_sub(LBL_LOCAL_BASE);
     let mut global_offs = [0usize; 8];
@@ -1225,6 +1226,7 @@ pub fn compile_basic_block(prog: &VerifiedProgram, blk: BasicBlock) -> Assembled
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]
+#[allow(dead_code)]
 fn compile_basic_block_fast(prog: &VerifiedProgram, blk: BasicBlock) -> (Vec<u8>, usize) {
     let mut e = Emitter::new(blk.insn_count * 8 + 64);
     emit_prologue(&mut e);
@@ -1427,15 +1429,22 @@ impl JitProgram {
                                 }
                             }
                         };
+                        struct LazyFrameGuard<'a>(&'a std::sync::Mutex<LazyJitState>);
+                        impl Drop for LazyFrameGuard<'_> {
+                            fn drop(&mut self) {
+                                let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                                st.engine.exit_frame();
+                            }
+                        }
+
                         ctx.callx_table = callx_ptr;
-                        x64::FixedNativeArena::call_trampoline(
-                            tramp_addr,
-                            ctx as *mut JitContext as *mut u8,
-                            body_addr,
-                        );
                         {
-                            let mut st = self.lazy.lock().unwrap_or_else(|e| e.into_inner());
-                            st.engine.exit_frame();
+                            let _frame_guard = LazyFrameGuard(&self.lazy);
+                            x64::DualMappedLazyArena::call_trampoline(
+                                tramp_addr,
+                                ctx as *mut JitContext as *mut u8,
+                                body_addr,
+                            );
                         }
                         if ctx.exit_code as i32 == EXIT_CODE_CONTINUE {
                             cur_pc = ctx.next_pc as usize;
@@ -1489,6 +1498,7 @@ impl JitProgram {
         }
     }
 
+    #[cfg(not(all(target_arch = "x86_64", unix)))]
     fn build_adhoc_block(&self, start_pc: usize) -> BasicBlock {
         let mut cur = start_pc;
         let mut count = 0usize;

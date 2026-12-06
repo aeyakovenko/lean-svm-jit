@@ -572,15 +572,42 @@ fn emit_push_call_frame(ver: Version, e: &mut OptEmitter, ret_pc: usize) {
 
 /// Emit an unconditional control-flow transfer to `tgt_pc` using:
 /// 1. 0-byte fallthrough if `allow_fallthrough && Some(tgt_pc) == next_trace_pc`
+trait BodyAddrLookup {
+    fn get_addr(&self, pc: usize) -> u64;
+}
+
+impl BodyAddrLookup for [u64] {
+    #[inline]
+    fn get_addr(&self, pc: usize) -> u64 {
+        self.get(pc).copied().unwrap_or(0)
+    }
+}
+
+impl BodyAddrLookup for Vec<u64> {
+    #[inline]
+    fn get_addr(&self, pc: usize) -> u64 {
+        self.get(pc).copied().unwrap_or(0)
+    }
+}
+
+impl BodyAddrLookup for [std::sync::atomic::AtomicU64] {
+    #[inline]
+    fn get_addr(&self, pc: usize) -> u64 {
+        self.get(pc)
+            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+}
+
 /// 2. Direct `jmp LBL_TRACE_BASE + idx` if `tgt_pc` is inside the current trace
 /// 3. Direct `jmp rel32` to `existing_body_addrs[tgt_pc]` (on x86_64 native arena!)
 /// 4. Patchable `jmp rel32` to a cold miss stub (backpatched when `tgt_pc` compiles!)
-fn emit_trace_jmp(
+fn emit_trace_jmp<A: BodyAddrLookup + ?Sized>(
     e: &mut OptEmitter,
     tgt_pc: usize,
     trace_pcs: &[usize],
     next_trace_pc: Option<usize>,
-    existing_body_addrs: &[u64],
+    existing_body_addrs: &A,
     allow_fallthrough: bool,
     native_direct_patching: bool,
     eager_mode: bool,
@@ -597,7 +624,7 @@ fn emit_trace_jmp(
         return;
     }
     if native_direct_patching {
-        let ext = existing_body_addrs.get(tgt_pc).copied().unwrap_or(0);
+        let ext = existing_body_addrs.get_addr(tgt_pc);
         if ext != 0 {
             e.items.push(OptItem::JmpExtAddr(ext));
         } else {
@@ -611,14 +638,14 @@ fn emit_trace_jmp(
 }
 
 /// Emit a conditional branch (`jcc cond, tgt_pc`) followed by fallthrough to `next_pc`!
-fn emit_trace_jcc(
+fn emit_trace_jcc<A: BodyAddrLookup + ?Sized>(
     e: &mut OptEmitter,
     cc: Cond,
     tgt_pc: usize,
     next_pc: usize,
     trace_pcs: &[usize],
     next_trace_pc: Option<usize>,
-    existing_body_addrs: &[u64],
+    existing_body_addrs: &A,
     native_direct_patching: bool,
     eager_mode: bool,
 ) {
@@ -632,7 +659,7 @@ fn emit_trace_jcc(
     if let Some(idx) = trace_pcs.iter().position(|&p| p == tgt_pc) {
         e.jcc(cc, LBL_TRACE_BASE + idx);
     } else if native_direct_patching {
-        let ext = existing_body_addrs.get(tgt_pc).copied().unwrap_or(0);
+        let ext = existing_body_addrs.get_addr(tgt_pc);
         if ext != 0 {
             e.items.push(OptItem::JccExtAddr(cc, ext));
         } else {
@@ -655,13 +682,13 @@ fn emit_trace_jcc(
     );
 }
 
-fn compile_block_opt(
+fn compile_block_opt<A: BodyAddrLookup + ?Sized>(
     prog: &VerifiedProgram,
     blk: BasicBlock,
     trace_idx: usize,
     trace_pcs: &[usize],
     next_trace_pc: Option<usize>,
-    existing_body_addrs: &[u64],
+    existing_body_addrs: &A,
     native_direct_patching: bool,
     eager_mode: bool,
     e: &mut OptEmitter,
@@ -1561,11 +1588,11 @@ impl OptTraceScratch {
     /// Greedily form a forward trace starting at `start_pc` (up to `MAX_TRACE_BLOCKS` uncompiled
     /// blocks AND strictly `≤ MAX_TRACE_INSNS` sBPF instructions total — anti-DoS!), following
     /// fallthroughs & unconditional `Ja` jumps, and compile it in ONE pass with ZERO heap allocs!
-    fn compile_trace(
+    fn compile_trace<A: BodyAddrLookup + ?Sized>(
         &mut self,
         prog: &VerifiedProgram,
         start_pc: usize,
-        existing_body_addrs: &[u64],
+        existing_body_addrs: &A,
         native_direct_patching: bool,
     ) -> bool {
         self.trace_pcs.clear();
@@ -1577,7 +1604,7 @@ impl OptTraceScratch {
             if cur >= prog.num_slots {
                 break;
             }
-            if existing_body_addrs.get(cur).copied().unwrap_or(0) != 0 {
+            if existing_body_addrs.get_addr(cur) != 0 {
                 break;
             }
             if self.trace_pcs.contains(&cur) {
@@ -3016,10 +3043,11 @@ pub(crate) fn compile_program_opt(prog: &VerifiedProgram) -> crate::jit::Assembl
     e.jmp(LBL_EAGER_BASE + prog.entry_pc);
 
     let n_blks = prog.blocks.len();
+    const EMPTY_ADDRS: &[u64] = &[];
     for i in 0..n_blks {
         let blk = prog.blocks[i];
         let next_pc = prog.blocks.get(i + 1).map(|b| b.start_pc);
-        compile_block_opt(prog, blk, 0, &[], next_pc, &[], false, true, &mut e);
+        compile_block_opt(prog, blk, 0, &[], next_pc, EMPTY_ADDRS, false, true, &mut e);
     }
     emit_miss_stubs_and_epilogue(&mut e);
 
@@ -3101,38 +3129,62 @@ pub(crate) fn compile_program_opt(prog: &VerifiedProgram) -> crate::jit::Assembl
 }
 
 /// Per-program optimizing trace-batched lazy JIT engine for `JitProgram` (`JitMode::OnTheFly` on
-/// `x86_64`), safely re-entrant across nested self-CPIs (`active_depth` + `retired_arenas` prevents
-/// any arena wrap from overwriting an in-flight outer frame!).
+/// `x86_64`), safely re-entrant across nested self-CPIs AND safely shareable across concurrent
+/// threads:
+/// - Backed by `DualMappedLazyArena` (dual-mapped RW+RX on Linux, monotonic page-sealing fallback
+///   on other Unix/seccomp hosts): live executable pages NEVER lose `PROT_EXEC` while executing!
+/// - `body_addrs` is a fixed `Box<[AtomicU64]>` published with `Release` stores (read atomically by
+///   native x86-64 `callx` dispatch without holding the mutex).
+/// - In-place backpatching (`incoming_patches` / `deferred_patches`) and arena `reset()` execute
+///   ONLY when `active_depth == 0`; if an arena fills while `active_depth > 0`, it is retired into
+///   `retired_arenas` until the last active frame exits.
 #[cfg(all(target_arch = "x86_64", unix))]
 pub(crate) struct LazyProgramEngine {
-    arena: Option<x64::FixedNativeArena>,
-    retired_arenas: Vec<x64::FixedNativeArena>,
+    arena: Option<x64::DualMappedLazyArena>,
+    retired_arenas: Vec<x64::DualMappedLazyArena>,
     trampoline_addr: u64,
     trampoline_bytes: Box<[u8]>,
-    body_addrs: Vec<u64>,
+    body_addrs: Box<[std::sync::atomic::AtomicU64]>,
     dirty_pcs: Vec<usize>,
     pending_backpatches: Vec<(usize, usize)>,
+    deferred_patches: Vec<(u32, u32)>,
     scratch: Option<OptTraceScratch>,
     active_depth: usize,
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]
 impl LazyProgramEngine {
-    const ARENA_CAP: usize = 4 * 1024 * 1024; // 4 MiB fixed W^X arena per active program
+    const ARENA_CAP: usize = 4 * 1024 * 1024; // 4 MiB pooled W^X arena per active program
     const MAX_BACKPATCHES: usize = 16_384;
 
     pub(crate) fn new(num_slots: usize) -> Self {
+        let mut body_addrs = Vec::with_capacity(num_slots + 2);
+        body_addrs.resize_with(num_slots + 2, || std::sync::atomic::AtomicU64::new(0));
         Self {
             arena: None,
             retired_arenas: Vec::new(),
             trampoline_addr: 0,
             trampoline_bytes: build_shared_entry_trampoline().into_boxed_slice(),
-            body_addrs: vec![0u64; num_slots + 2],
+            body_addrs: body_addrs.into_boxed_slice(),
             dirty_pcs: Vec::new(),
             pending_backpatches: Vec::new(),
+            deferred_patches: Vec::new(),
             scratch: None,
             active_depth: 0,
         }
+    }
+
+    fn install_trampoline(
+        arena: &mut x64::DualMappedLazyArena,
+        trampoline_bytes: &[u8],
+    ) -> Result<u64, ExitCode> {
+        let (addr, wrapped) = arena
+            .append_and_patch(trampoline_bytes, &[], &[])
+            .map_err(|_| ExitCode::ExecutionOverrun)?;
+        if wrapped || addr == 0 {
+            return Err(ExitCode::ExecutionOverrun);
+        }
+        Ok(addr)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -3140,16 +3192,15 @@ impl LazyProgramEngine {
             return;
         }
         for pc in self.dirty_pcs.drain(..) {
-            self.body_addrs[pc] = 0;
+            self.body_addrs[pc].store(0, std::sync::atomic::Ordering::Release);
         }
         self.pending_backpatches.clear();
+        self.deferred_patches.clear();
         self.retired_arenas.clear();
         if let Some(arena) = &mut self.arena {
-            arena.reset();
-            let (addr, _) = arena
-                .append_or_wrap(&self.trampoline_bytes)
+            arena.reset().expect("reset lazy arena");
+            self.trampoline_addr = Self::install_trampoline(arena, &self.trampoline_bytes)
                 .expect("reinstall shared trampoline");
-            self.trampoline_addr = addr;
         }
     }
 
@@ -3159,6 +3210,9 @@ impl LazyProgramEngine {
 
     pub(crate) fn exit_frame(&mut self) {
         self.active_depth = self.active_depth.saturating_sub(1);
+        if self.active_depth == 0 && !self.retired_arenas.is_empty() {
+            self.retired_arenas.clear();
+        }
     }
 
     /// Look up or trace-compile `cur_pc` (up to `MAX_TRACE_BLOCKS = 16`, `MAX_TRACE_INSNS = 512`),
@@ -3168,15 +3222,20 @@ impl LazyProgramEngine {
         prog: &VerifiedProgram,
         cur_pc: usize,
     ) -> Result<(u64, u64, u64, usize), ExitCode> {
-        let mut body_addr = self.body_addrs[cur_pc];
+        if self.active_depth == 0 && !self.deferred_patches.is_empty() {
+            if let Some(arena) = &mut self.arena {
+                arena.patch_abs_rel32(&self.deferred_patches);
+            }
+            self.deferred_patches.clear();
+        }
+
+        let mut body_addr = self.body_addrs[cur_pc].load(std::sync::atomic::Ordering::Acquire);
         let mut newly_compiled = 0usize;
         if body_addr == 0 {
             if self.arena.is_none() {
-                let mut arena = x64::FixedNativeArena::new(Self::ARENA_CAP)
+                let mut arena = x64::DualMappedLazyArena::new_pooled(Self::ARENA_CAP)
                     .map_err(|_| ExitCode::ExecutionOverrun)?;
-                let (t_addr, _) = arena
-                    .append_or_wrap(&self.trampoline_bytes)
-                    .map_err(|_| ExitCode::ExecutionOverrun)?;
+                let t_addr = Self::install_trampoline(&mut arena, &self.trampoline_bytes)?;
                 self.trampoline_addr = t_addr;
                 self.arena = Some(arena);
             }
@@ -3185,36 +3244,34 @@ impl LazyProgramEngine {
             }
 
             let scratch = self.scratch.as_mut().unwrap();
-            let ok = scratch.compile_trace(prog, cur_pc, &self.body_addrs, true);
+            let ok = scratch.compile_trace(prog, cur_pc, &*self.body_addrs, true);
             if !ok {
                 return Err(ExitCode::InvalidCallTarget);
             }
 
-            // Check if arena would overflow -> safe wrap (if active_depth == 0) or retire (if self-CPI!).
+            // Check if arena would overflow -> safe reset (if active_depth == 0) or retire
+            // (if concurrent threads or outer self-CPI frames are active!).
             let arena_ref = self.arena.as_ref().unwrap();
-            let aligned_next = (arena_ref.used() + 15) & !15;
-            if aligned_next + scratch.bytes.len().max(1) > arena_ref.capacity() {
+            if !arena_ref.fits_next(scratch.bytes.len()) {
                 for pc in self.dirty_pcs.drain(..) {
-                    self.body_addrs[pc] = 0;
+                    self.body_addrs[pc].store(0, std::sync::atomic::Ordering::Release);
                 }
                 self.pending_backpatches.clear();
+                self.deferred_patches.clear();
                 if self.active_depth == 0 {
                     let arena = self.arena.as_mut().unwrap();
-                    arena.reset();
-                    let (t_addr, _) = arena
-                        .append_or_wrap(&self.trampoline_bytes)
-                        .map_err(|_| ExitCode::ExecutionOverrun)?;
-                    self.trampoline_addr = t_addr;
+                    arena.reset().map_err(|_| ExitCode::ExecutionOverrun)?;
+                    self.trampoline_addr =
+                        Self::install_trampoline(arena, &self.trampoline_bytes)?;
                 } else {
-                    // Re-entrant self-CPI active: keep old arena live until outer frame exits!
+                    // Concurrent thread or re-entrant self-CPI active: keep old arena live until
+                    // all in-flight frames exit!
                     if let Some(old) = self.arena.take() {
                         self.retired_arenas.push(old);
                     }
-                    let mut fresh = x64::FixedNativeArena::new(Self::ARENA_CAP)
+                    let mut fresh = x64::DualMappedLazyArena::new_pooled(Self::ARENA_CAP)
                         .map_err(|_| ExitCode::ExecutionOverrun)?;
-                    let (t_addr, _) = fresh
-                        .append_or_wrap(&self.trampoline_bytes)
-                        .map_err(|_| ExitCode::ExecutionOverrun)?;
+                    let t_addr = Self::install_trampoline(&mut fresh, &self.trampoline_bytes)?;
                     self.trampoline_addr = t_addr;
                     self.arena = Some(fresh);
                 }
@@ -3223,22 +3280,28 @@ impl LazyProgramEngine {
                     .scratch
                     .as_mut()
                     .unwrap()
-                    .compile_trace(prog, cur_pc, &self.body_addrs, true);
+                    .compile_trace(prog, cur_pc, &*self.body_addrs, true);
                 if !ok2 {
                     return Err(ExitCode::InvalidCallTarget);
                 }
             }
 
+            let allow_in_place_patch = self.active_depth == 0;
             let scratch = self.scratch.as_mut().unwrap();
             scratch.incoming_patches.clear();
+            let mut matched_deferred: Vec<(usize, usize)> = Vec::new();
             let mut i = 0usize;
             while i < self.pending_backpatches.len() {
                 let (arena_rel_off, tgt_pc) = self.pending_backpatches[i];
                 if let Some(t_idx) = scratch.trace_pcs.iter().position(|&x| x == tgt_pc) {
-                    if scratch.incoming_patches.len() < scratch.incoming_patches.capacity() {
-                        scratch
-                            .incoming_patches
-                            .push((arena_rel_off, scratch.body_offs[t_idx]));
+                    if allow_in_place_patch {
+                        if scratch.incoming_patches.len() < scratch.incoming_patches.capacity() {
+                            scratch
+                                .incoming_patches
+                                .push((arena_rel_off, scratch.body_offs[t_idx]));
+                        }
+                    } else {
+                        matched_deferred.push((arena_rel_off, scratch.body_offs[t_idx]));
                     }
                     self.pending_backpatches.swap_remove(i);
                 } else {
@@ -3247,29 +3310,47 @@ impl LazyProgramEngine {
             }
 
             let arena = self.arena.as_mut().unwrap();
-            let (base_addr, _) = arena
-                .append_and_patch(
-                    &scratch.bytes,
-                    &scratch.self_patches,
-                    &scratch.incoming_patches,
-                )
+            let incoming: &[(usize, usize)] = if allow_in_place_patch {
+                &scratch.incoming_patches
+            } else {
+                &[]
+            };
+            let (base_addr, wrapped) = arena
+                .append_and_patch(&scratch.bytes, &scratch.self_patches, incoming)
                 .map_err(|_| ExitCode::ExecutionOverrun)?;
+            if wrapped || base_addr == 0 {
+                return Err(ExitCode::ExecutionOverrun);
+            }
             let trace_arena_off = (base_addr - arena.base_addr()) as usize;
+            let is_dual = arena.is_dual_mapped();
+
+            if is_dual && !matched_deferred.is_empty() {
+                for (arena_rel_off, local_tgt_off) in matched_deferred {
+                    if self.deferred_patches.len() < Self::MAX_BACKPATCHES {
+                        self.deferred_patches.push((
+                            arena_rel_off as u32,
+                            (trace_arena_off + local_tgt_off) as u32,
+                        ));
+                    }
+                }
+            }
 
             for (t_idx, &t_pc) in scratch.trace_pcs.iter().enumerate() {
                 let b_addr = base_addr + (scratch.body_offs[t_idx] as u64);
-                if self.body_addrs[t_pc] == 0 {
+                if self.body_addrs[t_pc].load(std::sync::atomic::Ordering::Relaxed) == 0 {
                     self.dirty_pcs.push(t_pc);
                 }
-                self.body_addrs[t_pc] = b_addr;
+                self.body_addrs[t_pc].store(b_addr, std::sync::atomic::Ordering::Release);
             }
-            for &(rel_off, tgt_pc) in &scratch.new_backpatches {
-                if self.pending_backpatches.len() < Self::MAX_BACKPATCHES {
-                    self.pending_backpatches.push((trace_arena_off + rel_off, tgt_pc));
+            if is_dual {
+                for &(rel_off, tgt_pc) in &scratch.new_backpatches {
+                    if self.pending_backpatches.len() < Self::MAX_BACKPATCHES {
+                        self.pending_backpatches.push((trace_arena_off + rel_off, tgt_pc));
+                    }
                 }
             }
             newly_compiled = scratch.trace_pcs.len();
-            body_addr = self.body_addrs[cur_pc];
+            body_addr = self.body_addrs[cur_pc].load(std::sync::atomic::Ordering::Acquire);
         }
         Ok((
             self.trampoline_addr,
