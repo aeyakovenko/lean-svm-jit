@@ -1526,3 +1526,209 @@ pub mod compat {
         }
     }
 }
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+    use crate::jit::CompiledUnit;
+    use crate::sbpf_jit::SbpfCompiledProgram;
+    use std::sync::Barrier;
+
+    fn assert_send<T: Send>() {}
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    /// Compile-time regression guard ensuring core JIT buffers, compiled programs, and engines
+    /// remain `Send + Sync` (or `Send`) identically across `x86_64` and `aarch64`.
+    #[test]
+    fn compile_time_send_sync_guards() {
+        assert_send_sync::<CompiledUnit>();
+        assert_send_sync::<JitProgram>();
+        assert_send_sync::<SbpfCompiledProgram>();
+        assert_send_sync::<SvmEngine>();
+        assert_send::<crate::x64::DualMappedLazyArena>();
+        #[cfg(feature = "litesvm-compat")]
+        assert_send_sync::<compat::LiteSVM>();
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            assert_send_sync::<crate::x64::NativeCodeBuffer>();
+            assert_send::<crate::x64::NativeArena>();
+            assert_send::<crate::x64::FixedNativeArena>();
+            assert_send::<crate::x64::MonotonicLazyArena>();
+        }
+    }
+
+    /// Verify that bundled SPL Token, Token-2022, and ATA `Arc<JitProgram>` caches are shared
+    /// process-wide across threads (zero per-thread mmap/compile duplication) and execute
+    /// concurrently without data races or W^X faults in both `OnTheFly` and `Eager` modes.
+    #[test]
+    fn bundled_programs_shared_and_concurrent_across_threads() {
+        for mode in [JitMode::OnTheFly, JitMode::Eager] {
+            let main_engine = SvmEngine::new().with_jit_mode(mode);
+            let main_token = Arc::clone(&main_engine.programs[&SPL_TOKEN_PROGRAM_ID]);
+            let main_t22 = Arc::clone(&main_engine.programs[&SPL_TOKEN_2022_PROGRAM_ID]);
+            let main_ata = Arc::clone(&main_engine.programs[&ATA_PROGRAM_ID]);
+
+            // Verify `SvmEngine` can be moved across threads (`Send`).
+            let moved = std::thread::spawn(move || {
+                assert!(main_engine.programs.contains_key(&SPL_TOKEN_PROGRAM_ID));
+                main_engine
+            })
+            .join()
+            .expect("moving SvmEngine across threads must succeed");
+            drop(moved);
+
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::with_capacity(8);
+            for tid in 0..8usize {
+                let b = Arc::clone(&barrier);
+                let ref_token = Arc::clone(&main_token);
+                let ref_t22 = Arc::clone(&main_t22);
+                let ref_ata = Arc::clone(&main_ata);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let mut eng = SvmEngine::new().with_jit_mode(mode);
+                    assert!(Arc::ptr_eq(&eng.programs[&SPL_TOKEN_PROGRAM_ID], &ref_token));
+                    assert!(Arc::ptr_eq(&eng.programs[&SPL_TOKEN_2022_PROGRAM_ID], &ref_t22));
+                    assert!(Arc::ptr_eq(&eng.programs[&ATA_PROGRAM_ID], &ref_ata));
+
+                    // Execute real mainnet `pinocchio_token_program.so` (`InitializeMint2`)
+                    // concurrently across all 8 threads sharing the exact same `Arc<JitProgram>`.
+                    let mut mint_key = [0u8; 32];
+                    mint_key[0] = (tid + 1) as u8;
+                    let authority = [0x42u8; 32];
+                    let mut ix_data = Vec::with_capacity(35);
+                    ix_data.push(20u8); // InitializeMint2
+                    ix_data.push(6u8); // decimals
+                    ix_data.extend_from_slice(&authority);
+                    ix_data.push(0u8); // no freeze authority
+
+                    for iter in 0..4usize {
+                        let mut accounts = vec![InvokeAccount {
+                            key: mint_key,
+                            is_signer: false,
+                            is_writable: true,
+                            account: RuntimeAccount {
+                                lamports: 1_000_000_000,
+                                data: vec![0u8; 82],
+                                owner: SPL_TOKEN_PROGRAM_ID,
+                                executable: false,
+                                rent_epoch: 0,
+                            },
+                        }];
+                        let mut cu = DEFAULT_COMPUTE_BUDGET as i64;
+                        let mut logs = Vec::new();
+                        let mut return_data = ([0u8; 32], Vec::new());
+                        eng.invoke_instruction(
+                            &SPL_TOKEN_PROGRAM_ID,
+                            &ix_data,
+                            &mut accounts,
+                            &mut cu,
+                            &mut logs,
+                            &mut return_data,
+                            1,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("mode={mode:?} tid={tid} iter={iter} InitializeMint2 failed: {e:?}")
+                        });
+                        // Mint initialized flag at byte 45 == 1, decimals at byte 44 == 6.
+                        assert_eq!(accounts[0].account.data[44], 6);
+                        assert_eq!(accounts[0].account.data[45], 1);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("worker thread panicked");
+            }
+        }
+    }
+
+    /// Stress-test concurrent cold trace compilation & execution of a single shared
+    /// `Arc<JitProgram>` across 8 threads hitting 16 distinct branch targets simultaneously.
+    #[test]
+    fn jit_program_concurrent_cold_and_warm_branches() {
+        fn enc(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+            let mut b = [0u8; 8];
+            b[0] = op;
+            b[1] = (dst & 0x0f) | ((src & 0x0f) << 4);
+            b[2..4].copy_from_slice(&off.to_le_bytes());
+            b[4..8].copy_from_slice(&imm.to_le_bytes());
+            b
+        }
+
+        // Program reads 1-byte selector `sel = input[16]` (serialized 0-account input has
+        // `ix_data_len` at offset 8 and `ix_data[0]` at offset 16) and dispatches across
+        // 16 distinct basic blocks, each computing a unique arithmetic check and returning
+        // `0` if `sel == branch_idx` else `1`.
+        const N_BRANCHES: usize = 16;
+        let mut text = Vec::new();
+        // PC 0: r2 = *(u8 *)(r1 + 16)
+        text.extend_from_slice(&enc(0x71, 2, 1, 16, 0));
+        // PC 1..=N_BRANCHES: if r2 == k -> jump to branch_k (each branch is 3 insns at base + 3*k)
+        // Base of branches = 1 + N_BRANCHES + 2 (2 insns for fallback error return).
+        let branches_base = 1 + N_BRANCHES + 2;
+        for k in 0..N_BRANCHES {
+            let cur_pc = 1 + k;
+            let target_pc = branches_base + 3 * k;
+            let rel_off = (target_pc as isize - (cur_pc as isize + 1)) as i16;
+            text.extend_from_slice(&enc(0x15, 2, 0, rel_off, k as i32)); // jeq r2, k, +rel
+        }
+        // Fallback: return 99
+        text.extend_from_slice(&enc(0xb7, 0, 0, 0, 99));
+        text.extend_from_slice(&enc(0x95, 0, 0, 0, 0));
+        // 16 distinct basic blocks: compute r0 = r2 ^ k (must be 0!), exit.
+        for k in 0..N_BRANCHES {
+            text.extend_from_slice(&enc(0xbf, 0, 2, 0, 0)); // mov64 r0, r2
+            text.extend_from_slice(&enc(0xa7, 0, 0, 0, k as i32)); // xor64 r0, k
+            text.extend_from_slice(&enc(0x95, 0, 0, 0, 0)); // exit
+        }
+
+        let verified = verify_program(Version::V3, &text, 0).expect("valid sBPF v3 program");
+        let prog_id = [0x99u8; 32];
+
+        for mode in [JitMode::OnTheFly, JitMode::Eager] {
+            let shared_prog =
+                Arc::new(JitProgram::new(verified.clone(), Vec::new(), 0, mode).expect("JIT init"));
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::with_capacity(8);
+            for tid in 0..8usize {
+                let p = Arc::clone(&shared_prog);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let mut eng = SvmEngine::new().with_jit_mode(mode);
+                    eng.programs.insert(prog_id, p);
+                    b.wait();
+                    for round in 0..32usize {
+                        let sel = ((tid * 5 + round * 3) % N_BRANCHES) as u8;
+                        let mut cu = 50_000i64;
+                        let mut logs = Vec::new();
+                        let mut ret = ([0u8; 32], Vec::new());
+                        eng.invoke_instruction(
+                            &prog_id,
+                            &[sel],
+                            &mut [],
+                            &mut cu,
+                            &mut logs,
+                            &mut ret,
+                            1,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!("mode={mode:?} tid={tid} round={round} sel={sel} failed: {e:?}")
+                        });
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("branch worker panicked");
+            }
+            // Exercise `clear_lazy_cache()` after all threads exit (`active_depth == 0`) and re-run.
+            shared_prog.clear_lazy_cache();
+            let mut eng = SvmEngine::new().with_jit_mode(mode);
+            eng.programs.insert(prog_id, shared_prog);
+            let mut cu = 50_000i64;
+            let mut logs = Vec::new();
+            let mut ret = ([0u8; 32], Vec::new());
+            eng.invoke_instruction(&prog_id, &[7u8], &mut [], &mut cu, &mut logs, &mut ret, 1)
+                .expect("post-clear re-execution must succeed");
+        }
+    }
+}

@@ -79,3 +79,7 @@ required-features = ["litesvm-compat"]
 [[test]]
 name = "system_ata_litesvm_diff"
 required-features = ["litesvm-compat"]
+
+[[test]]
+name = "diff_tier1_builtins_syscalls"
+required-features = ["litesvm-compat"]

@@ -2320,6 +2320,14 @@ pub struct NativeCodeBuffer {
     cap: usize,
 }
 
+// SAFETY: `NativeCodeBuffer` exclusively owns its `mmap` slab, seals the active pages
+// `PROT_READ | PROT_EXEC` before construction returns, never mutates the mapping through `&self`,
+// and only demotes/releases the mapping in `Drop::drop(&mut self)` once no references remain.
+#[cfg(all(target_arch = "x86_64", unix))]
+unsafe impl Send for NativeCodeBuffer {}
+#[cfg(all(target_arch = "x86_64", unix))]
+unsafe impl Sync for NativeCodeBuffer {}
+
 #[cfg(all(target_arch = "x86_64", unix))]
 mod raw_mmap {
     use std::ffi::c_void;
@@ -2574,6 +2582,10 @@ pub struct NativeArena {
     chunks: Vec<ArenaChunk>,
 }
 
+// SAFETY: `NativeArena` exclusively owns its `mmap` chunks and only mutates them via `&mut self`.
+#[cfg(all(target_arch = "x86_64", unix))]
+unsafe impl Send for NativeArena {}
+
 #[cfg(all(target_arch = "x86_64", unix))]
 impl Default for NativeArena {
     fn default() -> Self {
@@ -2681,6 +2693,12 @@ pub struct FixedNativeArena {
     mprotect_count: usize,
     epoch: u64,
 }
+
+// SAFETY: `FixedNativeArena` exclusively owns its single `mmap` slab and only mutates it via
+// `&mut self`. Intentionally NOT `Sync`: `append_and_patch` flips live pages `RW -> RX`, so it
+// must never be mutated while another thread concurrently executes from the same arena.
+#[cfg(all(target_arch = "x86_64", unix))]
+unsafe impl Send for FixedNativeArena {}
 
 #[cfg(all(target_arch = "x86_64", unix))]
 impl FixedNativeArena {
@@ -2902,7 +2920,6 @@ impl FixedNativeArena {
     ///
     /// # Safety
     /// `trampoline_addr` and `body_addr` must be valid executable code addresses in this arena.
-    #[inline]
     #[inline(always)]
     pub unsafe fn call_trampoline(trampoline_addr: u64, ctx_ptr: *mut u8, body_addr: u64) {
         let f: unsafe extern "C" fn(*mut u8, u64) = std::mem::transmute(trampoline_addr as usize);
@@ -3070,7 +3087,6 @@ impl MonotonicLazyArena {
         Ok(())
     }
 
-    #[inline]
     #[inline(always)]
     pub unsafe fn call_trampoline(trampoline_addr: u64, ctx_ptr: *mut u8, body_addr: u64) {
         let f: unsafe extern "C" fn(*mut u8, u64) = std::mem::transmute(trampoline_addr as usize);
@@ -3303,6 +3319,24 @@ impl DualMappedLazyArena {
         }
     }
 
+    /// Returns `true` iff a block/trace of `code_len` bytes fits without wrapping,
+    /// accounting for 16-byte packing in `Dual` mode and 4 KiB page sealing in `Monotonic` mode.
+    #[inline]
+    pub fn fits_next(&self, code_len: usize) -> bool {
+        let len = code_len.max(1);
+        match &self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual { used, cap, .. } => {
+                let off = (*used + 15) & !15;
+                off.saturating_add(len) <= *cap
+            }
+            LazyArenaBacking::Monotonic(m) => {
+                let page_span = (len + 4095) & !4095;
+                m.sealed_end.saturating_add(page_span) <= m.cap
+            }
+        }
+    }
+
     /// Append pre-resolved `hot` + `cold` slices directly into the RW alias (zero `hot.extend(cold)`,
     /// zero `self_patches`) and apply `incoming_patches` `(caller_arena_rel_off, local_target_off)`
     /// with **0 `mprotect` syscalls**. Returns `(dst_rx_addr, wrapped)`.
@@ -3468,9 +3502,10 @@ impl DualMappedLazyArena {
                         );
                     }
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                    if !incoming_patches.is_empty() {
-                        let _ = core::arch::x86_64::__cpuid(0);
-                    }
+                    // Intel SDM Vol. 3A §9.1.3: serialize instruction fetch after emitting or
+                    // patching code through a distinct virtual alias (`rw_ptr` vs `rx_ptr`),
+                    // including after `reset()` reuses virtual addresses.
+                    let _ = core::arch::x86_64::__cpuid(0);
                     *used = off + len;
                     *code_bytes += code.len();
                     Ok((dst_rx, false))
@@ -3494,7 +3529,6 @@ impl DualMappedLazyArena {
         }
     }
 
-    #[inline]
     #[inline(always)]
     pub unsafe fn call_trampoline(trampoline_addr: u64, ctx_ptr: *mut u8, body_addr: u64) {
         let f: unsafe extern "C" fn(*mut u8, u64) = std::mem::transmute(trampoline_addr as usize);
