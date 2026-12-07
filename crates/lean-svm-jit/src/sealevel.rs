@@ -14,47 +14,9 @@
 //!   touches any reader's key — enabling 100% lock-free parallel execution over shared
 //!   read-only state with deterministic post-wave commit identical to sequential execution.
 
-use std::collections::{BinaryHeap, HashMap};
-use std::hash::{BuildHasher, Hasher};
+use std::collections::{hash_map::RandomState, BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
-
-/// Fast identity-prefix hasher for 32-byte Solana pubkeys (zero external deps).
-#[derive(Default, Clone, Copy)]
-struct KeyPrefixHasher(u64);
-
-impl Hasher for KeyPrefixHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        if bytes.len() >= 16 {
-            let a = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-            let b = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-            self.0 = a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b;
-        } else {
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for &b in bytes {
-                h = (h ^ (b as u64)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            self.0 = h;
-        }
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-#[derive(Default, Clone, Copy)]
-struct KeyPrefixBuildHasher;
-
-impl BuildHasher for KeyPrefixBuildHasher {
-    type Hasher = KeyPrefixHasher;
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        KeyPrefixHasher(0)
-    }
-}
 
 /// Account-lock declaration for a single Solana transaction.
 #[derive(Clone, Debug, Default)]
@@ -103,10 +65,10 @@ pub fn schedule_sealevel_waves(tx_locks: &[TxLocks]) -> SealevelSchedule {
     }
 
     let cap = (n * 4).max(64);
-    let mut last_writer: HashMap<[u8; 32], usize, KeyPrefixBuildHasher> =
-        HashMap::with_capacity_and_hasher(cap, KeyPrefixBuildHasher);
-    let mut last_accessor: HashMap<[u8; 32], usize, KeyPrefixBuildHasher> =
-        HashMap::with_capacity_and_hasher(cap, KeyPrefixBuildHasher);
+    let mut last_writer: HashMap<[u8; 32], usize, RandomState> =
+        HashMap::with_capacity_and_hasher(cap, RandomState::new());
+    let mut last_accessor: HashMap<[u8; 32], usize, RandomState> =
+        HashMap::with_capacity_and_hasher(cap, RandomState::new());
 
     let mut waves: Vec<Vec<usize>> = Vec::new();
     for (tx_idx, locks) in tx_locks.iter().enumerate() {
@@ -257,10 +219,10 @@ pub fn build_sealevel_dag(tx_locks: &[TxLocks]) -> SealevelDag {
     }
 
     let cap = (n * 4).max(64);
-    let mut last_writer: HashMap<[u8; 32], usize, KeyPrefixBuildHasher> =
-        HashMap::with_capacity_and_hasher(cap, KeyPrefixBuildHasher);
-    let mut readers_since_writer: HashMap<[u8; 32], Vec<usize>, KeyPrefixBuildHasher> =
-        HashMap::with_capacity_and_hasher(cap, KeyPrefixBuildHasher);
+    let mut last_writer: HashMap<[u8; 32], usize, RandomState> =
+        HashMap::with_capacity_and_hasher(cap, RandomState::new());
+    let mut readers_since_writer: HashMap<[u8; 32], Vec<usize>, RandomState> =
+        HashMap::with_capacity_and_hasher(cap, RandomState::new());
 
     let mut in_degree = vec![0u32; n];
     let mut dependents: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
@@ -290,12 +252,12 @@ pub fn build_sealevel_dag(tx_locks: &[TxLocks]) -> SealevelDag {
                     }
                     readers.clear();
                 } else if let Some(&w) = last_writer.get(&k) {
-                    if !preds_scratch.contains(&w) {
+                    if w != tx_idx && !preds_scratch.contains(&w) {
                         preds_scratch.push(w);
                     }
                 }
             } else if let Some(&w) = last_writer.get(&k) {
-                if !preds_scratch.contains(&w) {
+                if w != tx_idx && !preds_scratch.contains(&w) {
                     preds_scratch.push(w);
                 }
             }
@@ -559,5 +521,39 @@ mod tests {
         assert_eq!(dag_out.len(), 8);
         let final_dag: [u64; 8] = core::array::from_fn(|i| *shared_state[i].lock().unwrap());
         assert_eq!(seq_state, final_dag, "Sealevel DAG state must match sequential bit-for-bit!");
+    }
+
+    #[test]
+    fn test_sealevel_duplicate_write_keys_and_seeded_32b_hash() {
+        use std::hash::BuildHasher;
+        let b1 = RandomState::new();
+        let b2 = RandomState::new();
+        let mut k_a = [0xAAu8; 32];
+        let mut k_b = [0xAAu8; 32];
+        k_b[31] = 0xAB; // differs only in tail bytes 16..32
+        let h_a1 = b1.hash_one(k_a);
+        let h_b1 = b1.hash_one(k_b);
+        let h_a2 = b2.hash_one(k_a);
+        assert_ne!(h_a1, h_b1, "hasher must mix bytes 16..32");
+        assert_ne!(h_a1, h_a2, "hasher must use per-map random seed");
+
+        k_a[0] = 1;
+        let locks = vec![
+            TxLocks {
+                read_keys: vec![k_a],
+                write_keys: vec![k_a, k_a],
+                weight: 1,
+            },
+            TxLocks {
+                read_keys: vec![],
+                write_keys: vec![k_a],
+                weight: 1,
+            },
+        ];
+        let dag = build_sealevel_dag(&locks);
+        assert_eq!(dag.in_degree, vec![0, 1]);
+        assert_eq!(dag.dependents[0], vec![1]);
+        let out = execute_dag_parallel(&dag, 2, &|| (), &|_, i| i);
+        assert_eq!(out, vec![0, 1]);
     }
 }

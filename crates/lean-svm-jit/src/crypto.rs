@@ -638,6 +638,13 @@ impl EdwardsPoint {
         self.add(o.neg())
     }
 
+    fn is_small_order(self) -> bool {
+        let p2 = self.add(self);
+        let p4 = p2.add(p2);
+        let p8 = p4.add(p4);
+        p8.x.is_zero() && p8.y.eq_fe(p8.z)
+    }
+
     fn scalar_mul(self, scalar_le: &[u8; 32]) -> Self {
         let mut acc = Self::identity();
         let mut addend = self;
@@ -1126,18 +1133,20 @@ pub fn ed25519_verify(pubkey: &[u8; 32], signature: &[u8; 64], message: &[u8]) -
     let Some(a_pt) = EdwardsPoint::decompress(pubkey) else {
         return false;
     };
-    let Some(r_pt) = EdwardsPoint::decompress(&r_bytes) else {
+    if a_pt.is_small_order() {
         return false;
-    };
+    }
     let Some(base) = EdwardsPoint::decompress(&ED25519_BASEPOINT_COMPRESSED) else {
         return false;
     };
     let h = Sha512::hash_slices(&[&r_bytes, pubkey, message]);
     let k = ed25519_scalar_reduce_512(&h);
-    // Check `[s]B == R + [k]A`
-    let lhs = base.scalar_mul(&s_bytes);
-    let rhs = r_pt.add(a_pt.scalar_mul(&k));
-    lhs.compress() == rhs.compress()
+    // Compute R' = [s]B - [k]A and enforce canonical R encoding + non-small-order (Agave SIMD-0152)
+    let expected_r = base.scalar_mul(&s_bytes).sub(a_pt.scalar_mul(&k));
+    if expected_r.is_small_order() {
+        return false;
+    }
+    expected_r.compress() == r_bytes
 }
 
 /// Solana `create_program_address`: returns `Some(pda)` iff the SHA-256 hash is NOT on Ed25519 curve.
@@ -1840,5 +1849,35 @@ mod tests {
             }
         }
         assert!(on_cnt > 9000 && on_cnt < 11000, "unexpected on-curve ratio: {on_cnt}/20000");
+    }
+
+    #[test]
+    fn test_ed25519_verify_rejects_non_canonical_r_with_prime_order_pubkey() {
+        // Use prime-order basepoint A = B, non-canonical R = -0 or y = p + 1 (both decode to identity),
+        // and s = H(R || A || msg) mod L so `[s]B == (0,1) + [k]B` algebraically!
+        // Only canonical R encoding check (`expected_r.compress() == r_bytes`) + small-order R check
+        // catches this forgery.
+        let a_bytes = ED25519_BASEPOINT_COMPRESSED;
+        let msg = b"prime-order-noncanon-r";
+        let mut r_neg_zero = [0u8; 32];
+        r_neg_zero[0] = 1;
+        r_neg_zero[31] = 0x80;
+        let mut r_ge_p = [0xFFu8; 32];
+        r_ge_p[0] = 0xEE; // p + 1 = 2^255 - 18
+        r_ge_p[31] = 0x7F;
+        let mut r_canon_id = [0u8; 32];
+        r_canon_id[0] = 1;
+
+        for r_bytes in [r_neg_zero, r_ge_p, r_canon_id] {
+            let h = Sha512::hash_slices(&[&r_bytes, &a_bytes, msg]);
+            let s_bytes = ed25519_scalar_reduce_512(&h);
+            let mut sig = [0u8; 64];
+            sig[0..32].copy_from_slice(&r_bytes);
+            sig[32..64].copy_from_slice(&s_bytes);
+            assert!(
+                !ed25519_verify(&a_bytes, &sig, msg),
+                "must reject non-canonical/small-order R={r_bytes:02x?}"
+            );
+        }
     }
 }

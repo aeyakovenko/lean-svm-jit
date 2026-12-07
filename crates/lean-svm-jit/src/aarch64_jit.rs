@@ -46,6 +46,7 @@ extern "C" {
         fd: i32,
         offset: isize,
     ) -> *mut core::ffi::c_void;
+    fn mprotect(addr: *mut core::ffi::c_void, length: usize, prot: i32) -> i32;
     fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
 }
 
@@ -73,18 +74,22 @@ impl MmapCodeBuf {
             mmap(
                 core::ptr::null_mut(),
                 cap,
-                PROT_READ | PROT_WRITE | PROT_EXEC,
+                PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS,
                 -1,
                 0,
             )
         };
         if p == MAP_FAILED || p.is_null() {
-            return Err("aarch64 mmap RWX failed");
+            return Err("aarch64 mmap RW failed");
         }
         unsafe {
             core::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, p as *mut u8, len_bytes);
             clear_icache(p as usize, len_bytes);
+            if mprotect(p, cap, PROT_READ | PROT_EXEC) != 0 {
+                munmap(p, cap);
+                return Err("aarch64 mprotect RX failed");
+            }
         }
         Ok(Self {
             ptr: p as *mut u8,
@@ -562,6 +567,19 @@ enum ColdStub {
     },
 }
 
+impl ColdStub {
+    #[inline]
+    fn first_branch_word(&self) -> usize {
+        match *self {
+            ColdStub::OocBlock { branch_word, .. }
+            | ColdStub::Trap { branch_word, .. }
+            | ColdStub::CallxUncompiled { branch_word, .. }
+            | ColdStub::StackSpanMiss { branch_word, .. } => branch_word,
+            ColdStub::LoadSpanMiss { branch_words, .. } => branch_words[0].min(branch_words[1]),
+        }
+    }
+}
+
 impl Emitter {
     fn new(cap: usize) -> Self {
         Self {
@@ -789,11 +807,23 @@ impl Aarch64CompiledProgram {
                             _ => true,
                         };
                         if need_compile {
-                            // If already had a lazy unit and hit an uncompiled `callx` target,
-                            // collect all previously compiled roots + new `cur_pc` (or upgrade to full!)
+                            // If already had a compiled unit and hit an uncompiled `callx` target,
+                            // preserve all previously compiled block leaders/roots + new `cur_pc`.
                             let upgrade_full = wr.is_some();
-                            let roots = if upgrade_full {
-                                vec![self.entry_pc, cur_pc]
+                            let roots = if let Some(prev) = wr.as_ref() {
+                                let mut r: Vec<usize> = prev
+                                    .pc_table
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, &w)| (w != u32::MAX).then_some(i))
+                                    .collect();
+                                if !r.contains(&self.entry_pc) {
+                                    r.push(self.entry_pc);
+                                }
+                                if !r.contains(&cur_pc) {
+                                    r.push(cur_pc);
+                                }
+                                r
                             } else {
                                 vec![cur_pc]
                             };
@@ -1186,17 +1216,7 @@ fn compile_aarch64_unit_inner(
     }
     e.emit(enc_ldr_uoff(MemWidth::B8, X15, X_CTX, OFF_STACK_BIAS));
     e.emit(enc_ldr_uoff(MemWidth::B8, X17, X_CTX, OFF_FIXED_REGIONS + 80));
-    e.emit_add_u32(X8, X_CTX, OFF_FLAT_REGIONS);
-    // Sync fixed_regions[2..4] (stack & heap) into flat_regions[2..4] in case syscall expanded them
-    e.emit_add_u32(X1, X_CTX, OFF_FIXED_REGIONS);
-    e.emit(enc_ldp64_off(X2, X3, X1, 64));
-    e.emit(enc_stp64_off(X2, X3, X8, 64));
-    e.emit(enc_ldp64_off(X2, X3, X1, 80));
-    e.emit(enc_stp64_off(X2, X3, X8, 80));
-    e.emit(enc_ldp64_off(X2, X3, X1, 96));
-    e.emit(enc_stp64_off(X2, X3, X8, 96));
-    e.emit(enc_ldp64_off(X2, X3, X1, 112));
-    e.emit(enc_stp64_off(X2, X3, X8, 112));
+    emit_sync_flat_regions(&mut e);
     e.emit(enc_ldp64_post(X_LR, XZR, X_SP, 16));
     // If rc (w0) != 0 -> exit via common_exit (ctx.exit_code already set by trampoline)
     let cbz_ok = e.pos();
@@ -1273,28 +1293,7 @@ fn compile_aarch64_unit_inner(
     // Restore X6, X7, X8, x9..x14, stack_bias x15, stack_len x17, X_LR + sync flat_regions[2..5]
     e.emit(enc_ldr_uoff(MemWidth::B8, X15, X_CTX, OFF_STACK_BIAS));
     e.emit(enc_ldr_uoff(MemWidth::B8, X17, X_CTX, OFF_FIXED_REGIONS + 80));
-    e.emit_add_u32(X8, X_CTX, OFF_FLAT_REGIONS);
-    e.emit_add_u32(X1, X_CTX, OFF_FIXED_REGIONS);
-    e.emit(enc_ldp64_off(X2, X3, X1, 64));
-    e.emit(enc_stp64_off(X2, X3, X8, 64));
-    e.emit(enc_ldp64_off(X2, X3, X1, 80));
-    e.emit(enc_stp64_off(X2, X3, X8, 80));
-    e.emit(enc_ldp64_off(X2, X3, X1, 96));
-    e.emit(enc_stp64_off(X2, X3, X8, 96));
-    e.emit(enc_ldp64_off(X2, X3, X1, 112));
-    e.emit(enc_stp64_off(X2, X3, X8, 112));
-    // Also sync tlb[0] -> flat_regions[4] if tlb[0].vaddr == MM_INPUT_START
-    e.emit_add_u32(X1, X_CTX, OFF_TLB);
-    e.emit(enc_ldp64_off(X2, X3, X1, 0));
-    e.emit(enc_movz64(X4, 4, 2)); // 0x4_0000_0000
-    e.emit(enc_subs64_reg(XZR, X2, X4));
-    let br_skip_in = e.pos();
-    e.emit(0); // b.ne skip
-    e.emit(enc_stp64_off(X2, X3, X8, 128));
-    e.emit(enc_ldp64_off(X2, X3, X1, 16));
-    e.emit(enc_stp64_off(X2, X3, X8, 144));
-    let pos_skip_in = e.pos();
-    e.words[br_skip_in] = enc_bcond(COND_NE, (pos_skip_in - br_skip_in) as i32);
+    emit_sync_flat_regions(&mut e);
 
     e.emit(enc_ldp64_off(6, 7, X_SP, 64));
     e.emit(enc_ldp64_off(13, 14, X_SP, 48));
@@ -1383,7 +1382,11 @@ fn compile_aarch64_unit_inner(
 
     for (li, &b_start) in leaders.iter().enumerate() {
         let next_leader = leaders.get(li + 1).copied();
-        let can_fallthrough_next = e.cold_stubs.len() < 800;
+        let stubs_within_range = e
+            .cold_stubs
+            .first()
+            .map_or(true, |s| e.pos().saturating_sub(s.first_branch_word()) < 100_000);
+        let can_fallthrough_next = e.cold_stubs.len() < 800 && stubs_within_range;
         // Measure block instructions
         let mut b_insns: Vec<(usize, Insn)> = Vec::new();
         let mut pc = b_start;
@@ -2311,7 +2314,30 @@ fn compile_aarch64_unit_inner(
                     e.emit(enc_ldr_uoff(MemWidth::B8, map_sbpf_reg(9), X3, 24));
                     e.emit(enc_ldr_uoff(MemWidth::B8, map_sbpf_reg(10), X3, 32));
                     e.emit(enc_ldr_uoff(MemWidth::B8, X0, X3, 40)); // return_pc
+                    // Bounds-check return_pc < num_slots (CallImm/CallReg at last slot pushes num_slots)
+                    e.emit_mov_imm64(X2, num_slots as u64);
+                    e.emit(enc_subs64_reg(XZR, X0, X2));
+                    let br_in_bounds = e.pos();
+                    e.emit(0); // b.lo in_bounds
+                    e.emit(enc_str_uoff(MemWidth::B8, X0, X_CTX, OFF_NEXT_PC));
+                    e.emit(enc_movz32(X0, SbpfExitCode::ExecutionOverrun as u16, 0));
+                    e.emit(enc_str_uoff(MemWidth::B4, X0, X_CTX, OFF_EXIT_CODE));
+                    e.emit(enc_b(common_exit_word as i32 - e.pos() as i32));
+                    let pos_in_bounds = e.pos();
+                    e.words[br_in_bounds] = enc_bcond(COND_LO, (pos_in_bounds - br_in_bounds) as i32);
+
                     e.emit(enc_ldr32_reg_lsl2(X1, X_PC_TABLE, X0));
+                    e.emit_mov_imm32(X2, u32::MAX);
+                    e.emit(enc_subs32_reg(XZR, X1, X2));
+                    let br_compiled = e.pos();
+                    e.emit(0); // b.ne compiled
+                    e.emit(enc_str_uoff(MemWidth::B8, X0, X_CTX, OFF_NEXT_PC));
+                    e.emit_mov_imm32(X0, SbpfExitCode::Continue as u32);
+                    e.emit(enc_str_uoff(MemWidth::B4, X0, X_CTX, OFF_EXIT_CODE));
+                    e.emit(enc_b(common_exit_word as i32 - e.pos() as i32));
+                    let pos_compiled = e.pos();
+                    e.words[br_compiled] = enc_bcond(COND_NE, (pos_compiled - br_compiled) as i32);
+
                     e.emit(enc_add64_reg(X1, X_CODE_BASE, X1, 2));
                     e.emit(enc_br(X1));
                     terminated = true;
@@ -2480,6 +2506,9 @@ fn flush_cold_stubs(e: &mut Emitter, common_exit_word: usize) -> Result<(), &'st
                 stack_frame_size,
             } => {
                 let delta = stub_pos as i32 - branch_word as i32;
+                if delta.abs() >= 260_000 {
+                    return Err("CallxUncompiled cold stub out of B.cond range");
+                }
                 e.words[branch_word] = enc_bcond(COND_EQ, delta);
                 emit_push_frame(e, ret_pc, manual_stack, stack_frame_size);
                 e.emit(enc_str_uoff(MemWidth::B8, X0, X_CTX, OFF_NEXT_PC));
@@ -2510,7 +2539,17 @@ fn flush_cold_stubs(e: &mut Emitter, common_exit_word: usize) -> Result<(), &'st
                 e.emit(enc_ccmp64_reg(X3, X4, 2, COND_HS));
                 let br_true_av = e.pos();
                 e.emit(0); // b.hi true_av
-                // Safe lazy stack expansion! Call helper_store1 (expands X17 = full_stack_len), set X6, resume!
+                // Safe lazy stack expansion! Probe the span's END byte (`r10 + min_off + span - 1`)
+                // so `helper_store1` misses `flat_regions[2]` and expands `X17` even when `min_off < X17`!
+                let probe_end_off = span.saturating_sub(1);
+                if probe_end_off > 0 {
+                    if probe_end_off < 4096 {
+                        e.emit(enc_add64_imm(X0, X0, probe_end_off, false));
+                    } else {
+                        e.emit_mov_imm64(X2, probe_end_off as u64);
+                        e.emit(enc_add64_reg(X0, X0, X2, 0));
+                    }
+                }
                 let bl_pos = e.pos();
                 e.emit(enc_bl(helper_store1 as i32 - bl_pos as i32));
                 e.emit_add_i16(X0, map_sbpf_reg(10), min_off);
@@ -2563,10 +2602,28 @@ fn flush_cold_stubs(e: &mut Emitter, common_exit_word: usize) -> Result<(), &'st
                 e.emit(enc_ccmp64_reg(X3, X4, 2, COND_HS));
                 let br_true_av = e.pos();
                 e.emit(0); // b.hi exact_av
-                // Safe lazy heap read enable! `helper_load1` returns `X1 = host_ptr(base + min_off)`!
+                // Safe lazy heap read enable! Probe span end byte, then shift host ptr back to span start!
+                let probe_end_off = span.saturating_sub(1);
+                if probe_end_off > 0 {
+                    if probe_end_off < 4096 {
+                        e.emit(enc_add64_imm(X0, X0, probe_end_off, false));
+                    } else {
+                        e.emit_mov_imm64(X2, probe_end_off as u64);
+                        e.emit(enc_add64_reg(X0, X0, X2, 0));
+                    }
+                }
                 let bl_pos = e.pos();
                 e.emit(enc_bl(helper_load1 as i32 - bl_pos as i32));
-                e.emit(enc_orr64_reg(X7, XZR, X1));
+                if probe_end_off > 0 {
+                    if probe_end_off < 4096 {
+                        e.emit(enc_sub64_imm(X7, X1, probe_end_off, false));
+                    } else {
+                        e.emit_mov_imm64(X2, probe_end_off as u64);
+                        e.emit(enc_sub64_reg(X7, X1, X2));
+                    }
+                } else {
+                    e.emit(enc_orr64_reg(X7, XZR, X1));
+                }
                 e.emit(enc_b(resume_word as i32 - e.pos() as i32));
 
                 let pos_exact_av = e.pos();
@@ -2737,6 +2794,38 @@ fn emit_load_span_setup(
     });
 }
 
+/// Sync `fixed_regions[2..4]` and `tlb[0]` (or zero if cleared) into `flat_regions[2..5]`.
+fn emit_sync_flat_regions(e: &mut Emitter) {
+    e.emit_add_u32(X8, X_CTX, OFF_FLAT_REGIONS);
+    e.emit_add_u32(X1, X_CTX, OFF_FIXED_REGIONS);
+    e.emit(enc_ldp64_off(X2, X3, X1, 64));
+    e.emit(enc_stp64_off(X2, X3, X8, 64));
+    e.emit(enc_ldp64_off(X2, X3, X1, 80));
+    e.emit(enc_stp64_off(X2, X3, X8, 80));
+    e.emit(enc_ldp64_off(X2, X3, X1, 96));
+    e.emit(enc_stp64_off(X2, X3, X8, 96));
+    e.emit(enc_ldp64_off(X2, X3, X1, 112));
+    e.emit(enc_stp64_off(X2, X3, X8, 112));
+    // Sync tlb[0] -> flat_regions[4] if tlb[0].vaddr == MM_INPUT_START, else zero flat_regions[4]
+    e.emit_add_u32(X1, X_CTX, OFF_TLB);
+    e.emit(enc_ldp64_off(X2, X3, X1, 0));
+    e.emit(enc_movz64(X4, 4, 2)); // 0x4_0000_0000
+    e.emit(enc_subs64_reg(XZR, X2, X4));
+    let br_clear = e.pos();
+    e.emit(0); // b.ne clear_flat4
+    e.emit(enc_stp64_off(X2, X3, X8, 128));
+    e.emit(enc_ldp64_off(X2, X3, X1, 16));
+    e.emit(enc_stp64_off(X2, X3, X8, 144));
+    let br_done = e.pos();
+    e.emit(0); // b done
+    let pos_clear = e.pos();
+    e.words[br_clear] = enc_bcond(COND_NE, (pos_clear - br_clear) as i32);
+    e.emit(enc_stp64_off(XZR, XZR, X8, 128));
+    e.emit(enc_stp64_off(XZR, XZR, X8, 144));
+    let pos_done = e.pos();
+    e.words[br_done] = enc_b((pos_done - br_done) as i32);
+}
+
 fn emit_push_frame(e: &mut Emitter, ret_pc: usize, manual_stack: bool, stack_frame_size: u32) {
     // frame_ptr = ctx + OFF_FRAMES + depth * 48 (uses scratch X2, X3)
     e.emit(enc_add64_reg(X2, X_DEPTH, X_DEPTH, 1)); // depth * 3
@@ -2872,6 +2961,25 @@ fn emit_mem_addr_fast(
 // Exact step-by-step OOC finisher (only runs when 0 <= cu_remaining < block_ic)
 // ============================================================================
 
+unsafe fn resolve_addr_via_trampoline(
+    ctx: &mut SbpfJitContext,
+    va: u64,
+    width: u64,
+    is_store: bool,
+    trampoline: unsafe extern "C" fn(u64) -> u32,
+) -> Option<*mut u8> {
+    ctx.cb_kind = CB_KIND_RESOLVE_ADDR as u32;
+    ctx.slow_mem_addr = va;
+    ctx.syscall_or_op = ((is_store as u64) << 8) | width;
+    ctx.slow_mem_val = 0;
+    let rc = trampoline(ctx as *mut SbpfJitContext as u64);
+    if rc == 0 && ctx.slow_mem_val != 0 {
+        Some(ctx.slow_mem_val as *mut u8)
+    } else {
+        None
+    }
+}
+
 unsafe fn resolve_mem_step(
     ctx: &mut SbpfJitContext,
     va: u64,
@@ -2880,27 +2988,35 @@ unsafe fn resolve_mem_step(
     trampoline: unsafe extern "C" fn(u64) -> u32,
 ) -> Option<*mut u8> {
     let width = w.bytes();
+    let slot = (va >> 32) as usize;
     for r in &ctx.regions {
         if r.len > 0 && va >= r.vaddr && va - r.vaddr <= r.len && r.len - (va - r.vaddr) >= width {
             if is_store && r.writable == 0 {
                 return None;
             }
-            if is_store && r.writable == 2 {
-                // Trigger CoW trampoline so materialization telemetry & permissions stay exact!
-                ctx.cb_kind = CB_KIND_RESOLVE_ADDR as u32;
-                ctx.slow_mem_addr = va;
-                ctx.syscall_or_op = ((is_store as u64) << 8) | width;
-                let rc = trampoline(ctx as *mut SbpfJitContext as u64);
-                return if rc == 0 {
-                    Some(ctx.slow_mem_val as *mut u8)
-                } else {
-                    None
-                };
+            let off = va - r.vaddr;
+            let lazy_unexpanded_store = is_store
+                && (slot == 2 || slot == 3)
+                && ctx.fixed_regions[slot].vaddr == r.vaddr
+                && (off + width > ctx.fixed_regions[slot].write_len);
+            if (is_store && r.writable == 2) || lazy_unexpanded_store {
+                return resolve_addr_via_trampoline(ctx, va, width, is_store, trampoline);
             }
-            return Some((r.host_ptr.wrapping_add(va - r.vaddr)) as *mut u8);
+            return Some((r.host_ptr.wrapping_add(off)) as *mut u8);
         }
     }
-    None
+    if slot == 4 && ctx.tlb[0].vaddr == 0x4_0000_0000 && va >= ctx.tlb[0].vaddr {
+        let off = va - ctx.tlb[0].vaddr;
+        let len = if is_store {
+            ctx.tlb[0].write_len
+        } else {
+            ctx.tlb[0].read_len
+        };
+        if off <= len && len - off >= width {
+            return Some((ctx.tlb[0].host_ptr.wrapping_add(off)) as *mut u8);
+        }
+    }
+    resolve_addr_via_trampoline(ctx, va, width, is_store, trampoline)
 }
 
 unsafe fn exec_exact_ooc_steps(
@@ -3282,5 +3398,52 @@ fn eval_cond32(c: JmpCond, a: u32, b: u32) -> bool {
         JmpCond::Slt => (a as i32) < (b as i32),
         JmpCond::Sle => (a as i32) <= (b as i32),
         JmpCond::Set => (a & b) != 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mmap_code_buf_strict_wx_permissions() {
+        let code = MmapCodeBuf::from_words(&[enc_ret()]).expect("from_words");
+        let base = code.base_addr() as usize;
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
+        let mut matched = false;
+        for line in maps.lines() {
+            let Some((range, rest)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some(perms) = rest.split_whitespace().next() else {
+                continue;
+            };
+            if let Some((s, e)) = range.split_once('-') {
+                if let (Ok(start), Ok(end)) =
+                    (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+                {
+                    if base >= start && base < end {
+                        assert_eq!(perms, "r-xp", "expected strict RX perms for JIT code, got {perms}");
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(matched, "MmapCodeBuf base {base:#x} not found in /proc/self/maps");
+    }
+
+    #[test]
+    fn test_callx_uncompiled_stub_rejects_bcond_overflow() {
+        let mut e = Emitter::new(260_100);
+        e.words.resize(260_050, enc_ret());
+        e.cold_stubs.push(ColdStub::CallxUncompiled {
+            branch_word: 0,
+            ret_pc: 1,
+            manual_stack: false,
+            stack_frame_size: 4096,
+        });
+        let err = flush_cold_stubs(&mut e, 0).unwrap_err();
+        assert_eq!(err, "CallxUncompiled cold stub out of B.cond range");
     }
 }
