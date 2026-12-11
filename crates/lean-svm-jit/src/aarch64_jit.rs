@@ -1382,10 +1382,11 @@ fn compile_aarch64_unit_inner(
 
     for (li, &b_start) in leaders.iter().enumerate() {
         let next_leader = leaders.get(li + 1).copied();
-        let stubs_within_range = e
-            .cold_stubs
-            .first()
-            .map_or(true, |s| e.pos().saturating_sub(s.first_branch_word()) < 100_000);
+        // 19-bit `B.cond` is ±262144 words. Flush once the oldest stub is past
+        // 128_000 so a following block cannot silently wrap the offset.
+        let stubs_within_range = e.cold_stubs.first().map_or(true, |s| {
+            e.pos().saturating_sub(s.first_branch_word()) <= COLD_STUB_BCOND_FLUSH_WORDS
+        });
         let can_fallthrough_next = e.cold_stubs.len() < 800 && stubs_within_range;
         // Measure block instructions
         let mut b_insns: Vec<(usize, Insn)> = Vec::new();
@@ -1450,6 +1451,13 @@ fn compile_aarch64_unit_inner(
         let mut load_cache: Option<(u8, i32, i32)> = None;
 
         for (step_idx, &(ipc, insn)) in b_insns.iter().enumerate() {
+            // A single straight-line block pushes its own `OocBlock` `B.LT` before this
+            // loop, when the stub list was empty, so the block-start gate never sees it.
+            // Flush at an instruction boundary (never between a helper `BL` and its
+            // guest `LDR`/`STR`) once that forward `B.cond` would pass 128_000 words.
+            if cold_stub_bcond_needs_flush(&e) {
+                flush_cold_stubs_with_skip(&mut e, common_exit_word)?;
+            }
             let cu_refund = block_ic - (step_idx as u32 + 1);
             let cu_refund_before = block_ic - (step_idx as u32);
             // Helper to check if a memory op can use an already-verified base register cache,
@@ -2440,6 +2448,37 @@ fn compile_aarch64_unit_inner(
         },
         snap,
     ))
+}
+
+/// Oldest pending forward `B.cond` must be patched before it reaches this distance.
+/// `enc_bcond` keeps 19 bits (±262_144 words); 128_000 leaves room for the stub body.
+const COLD_STUB_BCOND_FLUSH_WORDS: usize = 128_000;
+
+fn cold_stub_bcond_needs_flush(e: &Emitter) -> bool {
+    e.cold_stubs.first().is_some_and(|s| {
+        e.pos().saturating_sub(s.first_branch_word()) > COLD_STUB_BCOND_FLUSH_WORDS
+    })
+}
+
+/// Emit pending cold stubs in the middle of a block. An unconditional `B` skips the
+/// bodies so the fast path falls into the next guest instruction.
+fn flush_cold_stubs_with_skip(
+    e: &mut Emitter,
+    common_exit_word: usize,
+) -> Result<(), &'static str> {
+    if e.cold_stubs.is_empty() {
+        return Ok(());
+    }
+    let skip = e.pos();
+    e.emit(0);
+    flush_cold_stubs(e, common_exit_word)?;
+    let delta = e.pos() as i32 - skip as i32;
+    // `B` is a signed 26-bit word offset (±33_554_432). Stub bodies are far smaller.
+    if delta <= 0 || delta >= (1 << 25) {
+        return Err("cold stub skip branch out of B range");
+    }
+    e.words[skip] = enc_b(delta);
+    Ok(())
 }
 
 fn flush_cold_stubs(e: &mut Emitter, common_exit_word: usize) -> Result<(), &'static str> {

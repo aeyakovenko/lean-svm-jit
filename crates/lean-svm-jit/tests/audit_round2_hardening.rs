@@ -16,7 +16,7 @@
 
 use lean_svm_jit::crypto::ed25519_verify;
 use lean_svm_jit::crypto_ext::{
-    alt_bn128_g1_add, alt_bn128_g1_mul, alt_bn128_g2_add, alt_bn128_g2_mul,
+    alt_bn128_g1_add, alt_bn128_g1_mul, alt_bn128_g2_add, alt_bn128_g2_mul, poseidon_bn254_x5,
 };
 use lean_svm_jit::memory::{MM_HEAP_START, MM_INPUT_START, MM_STACK_START};
 use lean_svm_jit::sbpf::Version;
@@ -252,6 +252,46 @@ fn test_audit_r2_2_callx_uncompiled_long_fallthrough_no_bcond_truncation() {
     assert_eq!(ctx.regs[0], 99);
 }
 
+#[cfg(all(target_arch = "aarch64", unix))]
+#[test]
+fn test_audit_r2_2_single_block_ooc_bcond_flushed_before_19bit_wrap() {
+    // One straight-line block. Its `OocBlock` `B.LT` is pushed before any guest
+    // instruction, while `cold_stubs` is still empty, so a block-start flush gate
+    // never sees it. 66_000 `lddw`s expand to 264_000 AArch64 words, past the
+    // 19-bit `B.cond` limit (262_144). The compiler must flush that stub mid-block
+    // and the fast path must still execute the trailing `mov r0, 42; exit`.
+    const N: usize = 66_000;
+    let mut insns = Vec::with_capacity(N * 2 + 2);
+    for _ in 0..N {
+        insns.push(enc(0x18, 3, 0, 0, 0x5566_7788u32 as i32));
+        insns.push(enc(0x00, 0, 0, 0, 0x1122_3344u32 as i32));
+    }
+    insns.push(enc(0xb7, 0, 0, 0, 42));
+    insns.push(enc(0x95, 0, 0, 0, 0));
+
+    let text = pack(&insns);
+    let cfg = cfg_for(Version::V0);
+    let prog = Aarch64CompiledProgram::new(cfg, &text, 0, false, &|_| false)
+        .expect("single block past 262144 words must compile via mid-block stub flush");
+
+    let mut stack = vec![0u8; 4096];
+    let mut regs = [0u64; 11];
+    regs[10] = MM_STACK_START + 4096;
+    let mut ctx = SbpfJitContext::new_for_invoke(200_000, 0, &regs);
+    ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(MM_STACK_START);
+    ctx.fixed_regions[2] = TlbEntry {
+        vaddr: MM_STACK_START,
+        read_len: stack.len() as u64,
+        write_len: stack.len() as u64,
+        host_ptr: stack.as_mut_ptr() as u64,
+    };
+    let ec = unsafe { prog.run_with_text(&mut ctx, 0, &text, &|_| false, noop_trampoline) }
+        .expect("run");
+    assert_eq!(ec, SbpfExitCode::Ok);
+    assert_eq!(ctx.regs[0], 42);
+    assert_eq!(ctx.regs[3], 0x1122_3344_5566_7788);
+}
+
 // ============================================================================
 // #3 [HIGH] aarch64_jit: ColdStub::StackSpanMiss probes span start instead of span end
 // ============================================================================
@@ -373,6 +413,16 @@ fn test_audit_r2_4_exact_ooc_resolve_mem_step_falls_back_to_cb_resolve_addr() {
                 ctx.slow_mem_val = r.host_ptr.wrapping_add(addr - MM_HEAP_START);
                 return 0;
             }
+            if addr >= MM_STACK_START && addr < MM_HEAP_START {
+                let r = ctx.regions[0];
+                if r.len > 0 && addr >= r.vaddr && addr - r.vaddr + width <= r.len {
+                    let needed = addr - r.vaddr + width;
+                    ctx.fixed_regions[2].read_len = needed.max(ctx.fixed_regions[2].read_len);
+                    ctx.fixed_regions[2].write_len = needed.max(ctx.fixed_regions[2].write_len);
+                    ctx.slow_mem_val = r.host_ptr.wrapping_add(addr - r.vaddr);
+                    return 0;
+                }
+            }
             ctx.exit_code = SbpfExitCode::ResolveMemFault as u32;
             return 1;
         }
@@ -437,6 +487,39 @@ fn test_audit_r2_4_exact_ooc_resolve_mem_step_falls_back_to_cb_resolve_addr() {
     assert_eq!(u64::from_le_bytes(heap[128..136].try_into().unwrap()), 42);
     assert_eq!(RESOLVE_CALLS.load(Ordering::SeqCst), 1);
     assert!(ctx_b.fixed_regions[3].write_len >= 136);
+
+    // 3) Stack store past `fixed_regions[2].write_len` in `exec_exact_ooc_steps`.
+    // Span start is inside the mapped stack region but outside the lazy write window.
+    let text_c = pack(&[
+        enc(0xb7, 2, 0, 0, 7), // mov r2, 7
+        enc(0x7b, 1, 2, 0, 0), // stxdw [r1 + 0], r2
+        enc(0x95, 0, 0, 0, 0), // exit
+    ]);
+    RESOLVE_CALLS.store(0, Ordering::SeqCst);
+    let prog_c = Aarch64CompiledProgram::new(cfg, &text_c, 0, false, &|_| false).unwrap();
+    let mut stack = vec![0u8; 4096];
+    let mut regs_c = [0u64; 11];
+    regs_c[1] = MM_STACK_START + 100;
+    let mut ctx_c = SbpfJitContext::new_for_invoke(2, 0, &regs_c);
+    ctx_c.regions[0] = JitRegion {
+        vaddr: MM_STACK_START,
+        len: stack.len() as u64,
+        host_ptr: stack.as_mut_ptr() as u64,
+        writable: 1,
+    };
+    ctx_c.fixed_regions[2] = TlbEntry {
+        vaddr: MM_STACK_START,
+        read_len: 0,
+        write_len: 0,
+        host_ptr: stack.as_mut_ptr() as u64,
+    };
+    let ec_c = unsafe { prog_c.run_with_text(&mut ctx_c, 0, &text_c, &|_| false, dyn_resolve_trampoline) }
+        .expect("run");
+    assert_eq!(ec_c, SbpfExitCode::OutOfCompute);
+    assert_eq!(ctx_c.next_pc, 2);
+    assert_eq!(u64::from_le_bytes(stack[100..108].try_into().unwrap()), 7);
+    assert_eq!(RESOLVE_CALLS.load(Ordering::SeqCst), 1);
+    assert!(ctx_c.fixed_regions[2].write_len >= 108);
 }
 
 // ============================================================================
@@ -595,6 +678,18 @@ fn test_audit_r2_7_alt_bn128_rejects_oversized_and_enforces_agave_lengths() {
         "alt_bn128_g2_mul must reject len < 160"
     );
     assert!(alt_bn128_g2_mul(&[0u8; 161], false).is_none());
+}
+
+#[test]
+fn test_audit_r2_7_poseidon_error_codes_match_agave() {
+    // `poseidon_bn254_x5` still reports the specific PoseidonSyscallError codes.
+    // The syscall (below, in the Agave conformance test) collapses every hash
+    // error to r0 = 1 and aborts on bad parameters, matching Agave v4.
+    assert_eq!(poseidon_bn254_x5(true, &[]).unwrap_err(), 3);
+    assert_eq!(poseidon_bn254_x5(true, &[&[]]).unwrap_err(), 4);
+    assert_eq!(poseidon_bn254_x5(true, &[&[0u8; 33]]).unwrap_err(), 5);
+    assert_eq!(poseidon_bn254_x5(true, &[&[0xffu8; 32]]).unwrap_err(), 7);
+    assert_eq!(poseidon_bn254_x5(false, &[&[0xffu8; 32]]).unwrap_err(), 7);
 }
 
 // ============================================================================
@@ -865,6 +960,57 @@ fn test_audit_r2_agave_conformance_poseidon_and_curve_output_order() {
         assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
         assert_eq!(ctx.regs[0], 1);
     }
+    {
+        let mut ctx = make_ctx(&mut heap, &ro, &mut state);
+        ctx.syscall_hash = h.sol_poseidon as u64;
+        ctx.regs[1] = 0;
+        ctx.regs[2] = 0;
+        ctx.regs[4] = 13; // vals_len > 12 -> SyscallAbort (Agave InvalidLength)
+        ctx.regs[5] = MM_HEAP_START + 512;
+        assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 1);
+        assert_eq!(ctx.exit_code, ExitCode::SyscallAbort as u32);
+    }
+    // Empty slice, len > 32, and value >= modulus are hashv failures. Agave
+    // returns Ok(1) and does not forward codes 4/5/7 in r0.
+    {
+        heap[..16].copy_from_slice(&[0u8; 16]);
+        heap[0..8].copy_from_slice(&(MM_HEAP_START + 128).to_le_bytes());
+        heap[8..16].copy_from_slice(&0u64.to_le_bytes());
+        let mut ctx = make_ctx(&mut heap, &ro, &mut state);
+        ctx.syscall_hash = h.sol_poseidon as u64;
+        ctx.regs[1] = 0;
+        ctx.regs[2] = 0;
+        ctx.regs[3] = MM_HEAP_START;
+        ctx.regs[4] = 1;
+        ctx.regs[5] = MM_HEAP_START + 512;
+        assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
+        assert_eq!(ctx.regs[0], 1, "empty poseidon input must collapse to r0=1");
+    }
+    {
+        heap[8..16].copy_from_slice(&33u64.to_le_bytes());
+        let mut ctx = make_ctx(&mut heap, &ro, &mut state);
+        ctx.syscall_hash = h.sol_poseidon as u64;
+        ctx.regs[1] = 0;
+        ctx.regs[2] = 1; // LE
+        ctx.regs[3] = MM_HEAP_START;
+        ctx.regs[4] = 1;
+        ctx.regs[5] = MM_HEAP_START + 512;
+        assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
+        assert_eq!(ctx.regs[0], 1, "poseidon input longer than 32 bytes must collapse to r0=1");
+    }
+    {
+        heap[8..16].copy_from_slice(&32u64.to_le_bytes());
+        heap[128..160].fill(0xff);
+        let mut ctx = make_ctx(&mut heap, &ro, &mut state);
+        ctx.syscall_hash = h.sol_poseidon as u64;
+        ctx.regs[1] = 0;
+        ctx.regs[2] = 0; // BE
+        ctx.regs[3] = MM_HEAP_START;
+        ctx.regs[4] = 1;
+        ctx.regs[5] = MM_HEAP_START + 512;
+        assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
+        assert_eq!(ctx.regs[0], 1, "poseidon input >= modulus must collapse to r0=1");
+    }
 
     // 2. sol_curve_group_op Agave parity: invalid curve point + RO output buffer returns Ok(1)
     //    (Agave translates output buffer AFTER crypto op succeeds!).
@@ -877,6 +1023,21 @@ fn test_audit_r2_agave_conformance_poseidon_and_curve_output_order() {
         ctx.regs[3] = 0x1_0000_0000;
         ctx.regs[4] = 0x1_0000_0000;
         ctx.regs[5] = 0x1_0000_0000; // RO output buffer!
+        assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
+        assert_eq!(ctx.regs[0], 1);
+    }
+
+    // sol_curve_multiscalar_mul uses the same order: invalid point returns Ok(1)
+    // even when the output buffer is not writable.
+    {
+        ro[32..64].fill(0); // canonical scalar 0
+        let mut ctx = make_ctx(&mut heap, &ro, &mut state);
+        ctx.syscall_hash = h.sol_curve_multiscalar_mul as u64;
+        ctx.regs[1] = 1; // Ristretto
+        ctx.regs[2] = 0x1_0000_0000 + 32; // scalars
+        ctx.regs[3] = 0x1_0000_0000; // invalid point
+        ctx.regs[4] = 1;
+        ctx.regs[5] = 0x1_0000_0000; // RO output
         assert_eq!(unsafe { syscall_trampoline(&mut ctx as *mut JitContext as u64) }, 0);
         assert_eq!(ctx.regs[0], 1);
     }
