@@ -1606,19 +1606,29 @@ fn write_g2(p: G2Jac, be: bool) -> [u8; 128] {
     out
 }
 
+#[inline]
+fn validate_bn254_input<const N: usize>(input: &[u8], be: bool, allow_short_be: bool) -> Option<[u8; N]> {
+    if be && allow_short_be {
+        if input.len() > N {
+            return None;
+        }
+    } else if input.len() != N {
+        return None;
+    }
+    let mut padded = [0u8; N];
+    padded[..input.len()].copy_from_slice(input);
+    Some(padded)
+}
+
 pub fn alt_bn128_g1_add(input: &[u8], be: bool) -> Option<[u8; 64]> {
-    let mut padded = [0u8; 128];
-    let n = input.len().min(128);
-    padded[..n].copy_from_slice(&input[..n]);
+    let padded = validate_bn254_input::<128>(input, be, true)?;
     let p = read_g1(&padded[0..64], be)?;
     let q = read_g1(&padded[64..128], be)?;
     Some(write_g1(p.add(q), be))
 }
 
 pub fn alt_bn128_g1_mul(input: &[u8], be: bool) -> Option<[u8; 64]> {
-    let mut padded = [0u8; 96];
-    let n = input.len().min(96);
-    padded[..n].copy_from_slice(&input[..n]);
+    let padded = validate_bn254_input::<96>(input, be, true)?;
     let p = read_g1(&padded[0..64], be)?;
     let s_arr: [u8; 32] = padded[64..96].try_into().unwrap();
     let s = if be { U256::from_be_bytes(&s_arr) } else { U256::from_le_bytes(&s_arr) };
@@ -1626,18 +1636,14 @@ pub fn alt_bn128_g1_mul(input: &[u8], be: bool) -> Option<[u8; 64]> {
 }
 
 pub fn alt_bn128_g2_add(input: &[u8], be: bool) -> Option<[u8; 128]> {
-    let mut padded = [0u8; 256];
-    let n = input.len().min(256);
-    padded[..n].copy_from_slice(&input[..n]);
+    let padded = validate_bn254_input::<256>(input, be, false)?;
     let p = read_g2(&padded[0..128], be)?;
     let q = read_g2(&padded[128..256], be)?;
     Some(write_g2(p.add(q), be))
 }
 
 pub fn alt_bn128_g2_mul(input: &[u8], be: bool) -> Option<[u8; 128]> {
-    let mut padded = [0u8; 160];
-    let n = input.len().min(160);
-    padded[..n].copy_from_slice(&input[..n]);
+    let padded = validate_bn254_input::<160>(input, be, false)?;
     let p = read_g2(&padded[0..128], be)?;
     let s_arr: [u8; 32] = padded[128..160].try_into().unwrap();
     let s = if be { U256::from_be_bytes(&s_arr) } else { U256::from_le_bytes(&s_arr) };
