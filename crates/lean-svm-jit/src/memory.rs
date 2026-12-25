@@ -354,7 +354,8 @@ pub fn scrub_serialized_input_for_reuse(
 ///   1. Read-only accounts cannot change lamports, data, or owner.
 ///   2. Realloc growth is capped at `MAX_PERMITTED_DATA_INCREASE` (10 KiB).
 ///   3. Non-owner programs cannot debit lamports, change data, or reassign owner.
-///   4. Exact lamport conservation across all unique accounts (`∑ post == ∑ pre`).
+///   4. The owner can only change while the new data is all zeros.
+///   5. Exact lamport conservation across all unique accounts (`∑ post == ∑ pre`).
 /// - Pass 2 (commit): applies validated mutations and synchronizes duplicate account entries.
 pub fn deserialize_parameters(
     program_id: &[u8; 32],
@@ -415,7 +416,8 @@ pub fn deserialize_parameters(
             if data_changed && !owned_by_program {
                 return Err("ExternalAccountDataModified");
             }
-            if owner_changed && !owned_by_program {
+            // Agave `set_owner` runs after the data update, so it sees the new data.
+            if owner_changed && !(owned_by_program && new_data.iter().all(|&b| b == 0)) {
                 return Err("ModifiedProgramId");
             }
             if data_changed {

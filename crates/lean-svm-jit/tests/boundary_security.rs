@@ -134,6 +134,24 @@ fn ix_deserialize_atomic_and_enforces_all_solana_rules() {
         .copy_from_slice(&bad_len.to_le_bytes());
     assert!(deserialize_parameters(&prog_id, &ser, &mut accs).is_err());
 
+    // 5b. The owner program can give an account away only when its new data is all zeros (issue #17)
+    for (new_data, allowed) in [([1, 2, 3, 4], false), ([0, 0, 0, 1], false), ([0; 4], true)] {
+        let mut accs = mk_accounts();
+        let mut ser = serialize_parameters(&prog_id, &accs, &[]);
+        let meta = &ser.metas[0];
+        ser.buffer[meta.data_off..meta.data_off + 4].copy_from_slice(&new_data);
+        ser.buffer[meta.owner_off..meta.owner_off + 32].copy_from_slice(&other_owner);
+        let res = deserialize_parameters(&prog_id, &ser, &mut accs);
+        if allowed {
+            assert_eq!(res, Ok(()));
+            assert_eq!(accs[0].account.owner, other_owner);
+        } else {
+            assert_eq!(res, Err("ModifiedProgramId"), "data {new_data:?}");
+            assert_eq!(accs[0].account.owner, prog_id);
+            assert_eq!(accs[0].account.data, vec![1, 2, 3, 4]);
+        }
+    }
+
     // 6. Duplicate account privilege union ([A(ro), A(rw)]) + post-IX sync across both entries
     let mut dup_accs = vec![
         InvokeAccount {
