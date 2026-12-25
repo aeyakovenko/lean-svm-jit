@@ -175,6 +175,7 @@ fn assert_diff_matches(name: &str, elf: &[u8], ix_data: &[u8], init_data: &[u8])
                 jit_post.lamports, ref_post.lamports,
                 "[{name} / {mode:?}] post-state lamports diverged!"
             );
+            assert_eq!(jit_post.owner, ref_post.owner, "[{name} / {mode:?}] post-state owner diverged!");
         }
     }
 }
@@ -307,6 +308,29 @@ fn diff_fuzz_500_random_sbpf_programs_against_litesvm() {
         let text: Vec<u8> = prog.iter().flat_map(|x| x.iter().copied()).collect();
         let elf = build_sbpf_v3_elf(&text, &[]);
         assert_diff_matches(&format!("fuzz_case_{case}"), &elf, &[], &[0u8; 64]);
+    }
+}
+
+/// Account 0's owner starts at offset 48 from `r1`.
+const ACC0_OWNER_OFF: i16 = 48;
+
+#[test]
+fn diff_owner_change_needs_zeroed_data_against_litesvm() {
+    let give_away = insn(0x72, 1, 0, ACC0_OWNER_OFF, 0x77); // stb [r1 + owner], 0x77
+    let exit = [insn(0xb7, 0, 0, 0, 0), insn(0x95, 0, 0, 0, 0)].concat();
+    let set_first_word = |v: i32| insn(0x7a, 1, 0, ACC0_DATA_OFF, v); // stdw [r1 + data], v
+    let mut last_byte_set = [0u8; 64];
+    last_byte_set[63] = 1;
+    let mut first_word_set = [0u8; 64];
+    first_word_set[0] = 9;
+    for (name, before, init) in [
+        ("owner_change_zero_data", None, [0u8; 64]),
+        ("owner_change_last_byte_set", None, last_byte_set),
+        ("owner_change_after_clearing_data", Some(set_first_word(0)), first_word_set),
+        ("owner_change_after_writing_data", Some(set_first_word(5)), [0u8; 64]),
+    ] {
+        let text: Vec<u8> = before.iter().flatten().chain(&give_away).chain(&exit).copied().collect();
+        assert_diff_matches(name, &build_sbpf_v3_elf(&text, &[]), &[], &init);
     }
 }
 

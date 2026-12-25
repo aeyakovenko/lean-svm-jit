@@ -10,6 +10,7 @@
   Part A — Instruction (IX) Boundary:
   1. `ix_deserialize_readonly_immutable`       — read-only accounts never change lamports, owner, or data.
   2. `ix_deserialize_owner_only_debit_and_data` — non-owner programs cannot debit lamports, change data, or reassign owner.
+  2b. `ix_deserialize_owner_change_requires_zeroed_data` — an account changes owner only with all-zero data.
   3. `ix_deserialize_realloc_bounded`          — account data growth strictly ≤ 10 KiB (`MAX_PERMITTED_DATA_INCREASE`).
   4. `ix_deserialize_lamport_conservation`     — exact conservation `sumLamports post = sumLamports pre`.
   5. `ix_deserialize_unchanged_roundtrip`      — unchanged accounts round-trip cleanly.
@@ -74,6 +75,9 @@ def sumLamports : List InvokeAcc → Nat
 
 /-! ### Part A: Instruction (IX) Boundary — Atomic Two-Pass Deserializer -/
 
+/-- Every data byte is zero (Agave `is_zeroed`); empty data counts as zeroed. -/
+def isZeroed (data : ByteArray) : Bool := data.data.all (· == 0)
+
 /-- Validate a single account transition `(pre -> post)` against Solana's exact IX rules
     (mirrors Pass 1 of `memory.rs::deserialize_parameters`). -/
 def checkAccTransition (programId : UInt64) (pre post : InvokeAcc) :
@@ -95,7 +99,7 @@ def checkAccTransition (programId : UInt64) (pre post : InvokeAcc) :
       .error .externalAccountLamportSpend
     else if post.data != pre.data && !owned then
       .error .externalAccountDataModified
-    else if post.owner != pre.owner && !owned then
+    else if post.owner != pre.owner && !(owned && isZeroed post.data) then
       .error .modifiedProgramId
     else
       .ok { pre with lamports := post.lamports, owner := post.owner, data := post.data }
@@ -140,7 +144,8 @@ private theorem checkAccTransition_props (programId : UInt64) (pre post acc' : I
     acc'.data.size ≤ pre.data.size + MAX_PERMITTED_DATA_INCREASE ∧
     (pre.isWritable = false → acc' = pre) ∧
     (pre.owner ≠ programId →
-      acc'.lamports ≥ pre.lamports ∧ acc'.data = pre.data ∧ acc'.owner = pre.owner) := by
+      acc'.lamports ≥ pre.lamports ∧ acc'.data = pre.data ∧ acc'.owner = pre.owner) ∧
+    (acc'.owner ≠ pre.owner → isZeroed acc'.data = true) := by
   unfold checkAccTransition at h
   by_cases hPk : (post.pubkey != pre.pubkey) = true
   · simp [hPk] at h
@@ -158,16 +163,26 @@ private theorem checkAccTransition_props (programId : UInt64) (pre post acc' : I
           · simp [hDO] at h
           · simp only [hDO, Bool.false_eq_true, ↓reduceIte] at h
             injection h with hEq; subst hEq
-            exact ⟨rfl, rfl, hW, by omega, fun _ => rfl, fun _ => ⟨Nat.le_refl _, rfl, rfl⟩⟩
+            exact ⟨rfl, rfl, hW, by omega, fun _ => rfl, fun _ => ⟨Nat.le_refl _, rfl, rfl⟩,
+              fun hNe => absurd rfl hNe⟩
       | true =>
         simp only [hW, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
         by_cases hOwn : pre.owner = programId
-        · simp only [hOwn, beq_self_eq_true, Bool.not_true, Bool.and_false, Bool.false_eq_true, ↓reduceIte] at h
-          injection h with hEq; subst hEq
-          refine ⟨rfl, rfl, rfl, by dsimp only; omega, fun hF => absurd hF (by decide),
-            fun hNe => absurd hOwn hNe⟩
+        · simp only [hOwn, beq_self_eq_true, Bool.not_true, Bool.and_false, Bool.true_and,
+            Bool.false_eq_true, ↓reduceIte] at h
+          by_cases hMod : (post.owner != programId && !isZeroed post.data) = true
+          · simp [hMod] at h
+          · simp only [hMod, Bool.false_eq_true, ↓reduceIte] at h
+            injection h with hEq; subst hEq
+            refine ⟨rfl, rfl, rfl, by dsimp only; omega, fun hF => absurd hF (by decide),
+              fun hNe => absurd hOwn hNe, fun hNe => ?_⟩
+            dsimp only at hNe ⊢
+            rw [hOwn] at hNe
+            cases hZ : isZeroed post.data
+            · exact absurd (by simp [hZ, hNe]) hMod
+            · rfl
         · have hOwnF : (pre.owner == programId) = false := beq_false_of_ne hOwn
-          simp only [hOwnF, Bool.not_false, Bool.and_true] at h
+          simp only [hOwnF, Bool.false_and, Bool.not_false, Bool.and_true] at h
           by_cases hDeb : (decide (post.lamports < pre.lamports)) = true
           · simp [hDeb] at h
           · simp only [hDeb, Bool.false_eq_true, ↓reduceIte] at h
@@ -194,7 +209,7 @@ private theorem checkAccTransition_props (programId : UInt64) (pre post acc' : I
                     · rfl
                   exact LawfulBEq.eq_of_beq hBeq
                 exact ⟨rfl, rfl, rfl, by dsimp only; omega, fun hF => absurd hF (by decide),
-                  fun _ => ⟨hGe, hDatEq, hOwnEq⟩⟩
+                  fun _ => ⟨hGe, hDatEq, hOwnEq⟩, fun hNe => absurd hOwnEq hNe⟩
 
 private theorem checkAllTransitions_props (programId : UInt64) (pre post committed : List InvokeAcc)
     (h : checkAllTransitions programId pre post = .ok committed) :
@@ -208,7 +223,8 @@ private theorem checkAllTransitions_props (programId : UInt64) (pre post committ
       a1.data.size ≤ a0.data.size + MAX_PERMITTED_DATA_INCREASE ∧
       (a0.isWritable = false → a1 = a0) ∧
       (a0.owner ≠ programId →
-        a1.lamports ≥ a0.lamports ∧ a1.data = a0.data ∧ a1.owner = a0.owner) := by
+        a1.lamports ≥ a0.lamports ∧ a1.data = a0.data ∧ a1.owner = a0.owner) ∧
+      (a1.owner ≠ a0.owner → isZeroed a1.data = true) := by
   induction pre generalizing post committed with
   | nil =>
     cases post with
@@ -289,7 +305,20 @@ theorem ix_deserialize_owner_only_debit_and_data (programId : UInt64)
     (committed[i]'hCom).owner = (pre[i]'hPre).owner := by
   have ⟨hAll, _⟩ := deserializeIx_split programId pre post committed h
   have ⟨_, hP⟩ := checkAllTransitions_props programId pre post committed hAll
-  exact (hP i hPre hCom).2.2.2.2.2 hNotOwned
+  exact (hP i hPre hCom).2.2.2.2.2.1 hNotOwned
+
+/-- **Theorem 2b (`ix_deserialize_owner_change_requires_zeroed_data`)**:
+    An account whose owner changed holds only zero bytes, so no program can hand another program
+    an account with data that the new owner did not write. -/
+theorem ix_deserialize_owner_change_requires_zeroed_data (programId : UInt64)
+    (pre post committed : List InvokeAcc)
+    (h : deserializeIx programId pre post = .ok committed)
+    (i : Nat) (hPre : i < pre.length) (hCom : i < committed.length)
+    (hChanged : (committed[i]'hCom).owner ≠ (pre[i]'hPre).owner) :
+    isZeroed (committed[i]'hCom).data = true := by
+  have ⟨hAll, _⟩ := deserializeIx_split programId pre post committed h
+  have ⟨_, hP⟩ := checkAllTransitions_props programId pre post committed hAll
+  exact (hP i hPre hCom).2.2.2.2.2.2 hChanged
 
 /-- **Theorem 3 (`ix_deserialize_realloc_bounded`)**:
     Every committed account's data size grows by at most `MAX_PERMITTED_DATA_INCREASE` (10 KiB). -/

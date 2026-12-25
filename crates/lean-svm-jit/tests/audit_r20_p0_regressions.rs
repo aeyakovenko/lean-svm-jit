@@ -1207,3 +1207,266 @@ fn repro_medium2_pass19d_and_pass20c_rcx_host_heap_read() {
     );
     assert_eq!(ctx_20c.cu_remaining, iref_20c.cu_remaining);
 }
+
+// ============================================================================
+// Issue #16: fused jumps, folded tails, entry-point frames and loop exits
+// ============================================================================
+
+/// Runs `text` in the reference interpreter, Eager and Lazy, and requires the same exit code and
+/// compute units, and after a normal exit the same registers and account bytes.
+fn check_against_interpreter(name: &str, text: &[u8], entry: usize, mut regs: [u64; 11], a1: &[u8], a2: &[u8]) {
+    let cfg = default_cfg();
+    // `call` names its target by slot number in these programs.
+    let call_target = |imm: u32| Some(imm as usize);
+    regs[1] = A1;
+    regs[2] = A2;
+    let mut regions = vec![
+        (MM_STACK_START, vec![0u8; stack_len(cfg)], true),
+        (A1, a1.to_vec(), true),
+        (A2, a2.to_vec(), true),
+    ];
+    let want = interp_run(cfg, text, entry, 10_000, regs, &mut regions, &call_target);
+    for lazy in [false, true] {
+        let prog =
+            SbpfCompiledProgram::compile_with_mode(cfg, text, entry, lazy, &|_| false, &call_target).unwrap();
+        let mut stack = vec![0u8; stack_len(cfg)];
+        let (mut m1, mut m2) = (a1.to_vec(), a2.to_vec());
+        let table = SlowMemTable {
+            regions: vec![
+                (A1, m1.as_mut_ptr(), m1.len(), true),
+                (A2, m2.as_mut_ptr(), m2.len(), true),
+            ],
+        };
+        let mut ctx = make_ctx(cfg, 10_000, regs, &mut stack, &mut m1, &mut m2);
+        ctx.user_data = &table as *const SlowMemTable as *mut std::ffi::c_void;
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, entry, text, &|_| false, &call_target, cow_slow_mem_trampoline).unwrap()
+        };
+        assert_eq!(rc, want.exit_code, "{name}, lazy={lazy}: exit code");
+        assert_eq!(ctx.cu_remaining, want.cu_remaining, "{name}, lazy={lazy}: compute units");
+        if rc == SbpfExitCode::Ok {
+            assert_eq!(ctx.regs[..10], want.regs[..10], "{name}, lazy={lazy}: registers");
+            assert_eq!(m1, regions[1].1, "{name}, lazy={lazy}: account 1");
+            assert_eq!(m2, regions[2].1, "{name}, lazy={lazy}: account 2");
+        }
+    }
+}
+
+fn numbered_bytes(first: u8) -> Vec<u8> {
+    (0..64u8).map(|i| first.wrapping_add(i)).collect()
+}
+
+#[test]
+fn issue16_moved_pointer_between_length_check_and_subtraction() {
+    // `r6 = r1 + 8` sits between `jlt r3, 4` and `r3 -= 4`, and is then used inside the window of r1.
+    let text = pack(&[
+        enc(0x79, 5, 1, 0, 0),    // 0: r5 = [r1]
+        enc(0xa5, 3, 0, 8, 4),    // 1: if r3 < 4 goto 10
+        enc(0xbf, 6, 1, 0, 0),    // 2: r6 = r1
+        enc(0x07, 6, 0, 0, 8),    // 3: r6 += 8
+        enc(0x07, 3, 0, 0, -4),   // 4: r3 -= 4
+        enc(0x79, 7, 6, 0, 0),    // 5: r7 = [r6]
+        enc(0x79, 8, 1, 16, 0),   // 6: r8 = [r1 + 16]
+        enc(0x7b, 1, 7, 24, 0),   // 7: [r1 + 24] = r7
+        enc(0xb7, 0, 0, 0, 1),    // 8
+        enc(0x95, 0, 0, 0, 0),    // 9
+        enc(0xb7, 0, 0, 0, 2),    // 10
+        enc(0x95, 0, 0, 0, 0),    // 11
+    ]);
+    for len in [0u64, 3, 4, 9] {
+        let mut regs = [0u64; 11];
+        regs[3] = len;
+        check_against_interpreter("moved pointer", &text, 0, regs, &numbered_bytes(1), &numbered_bytes(101));
+    }
+}
+
+#[test]
+fn issue16_doubled_register_between_length_check_and_subtraction() {
+    // `r6 = r4; r6 += r6` must read the new r6, not the old one.
+    let text = pack(&[
+        enc(0xa5, 3, 0, 5, 4),    // 0: if r3 < 4 goto 6
+        enc(0xbf, 6, 4, 0, 0),    // 1: r6 = r4
+        enc(0x0f, 6, 6, 0, 0),    // 2: r6 += r6
+        enc(0x07, 3, 0, 0, -4),   // 3: r3 -= 4
+        enc(0xbf, 0, 6, 0, 0),    // 4: r0 = r6
+        enc(0x95, 0, 0, 0, 0),    // 5
+        enc(0xb7, 0, 0, 0, 2),    // 6
+        enc(0x95, 0, 0, 0, 0),    // 7
+    ]);
+    let mut regs = [0u64; 11];
+    regs[3] = 9;
+    regs[4] = 21;
+    regs[6] = 1_000;
+    check_against_interpreter("doubled register", &text, 0, regs, &numbered_bytes(1), &numbered_bytes(101));
+}
+
+#[test]
+fn issue16_folded_tail_that_falls_through() {
+    // The block 1..=2 gets a copy of 7..=8, whose last jump goes to 3, the next block in memory.
+    let text = pack(&[
+        enc(0x15, 3, 0, 4, 1),    // 0: if r3 == 1 goto 5
+        enc(0x07, 4, 0, 0, 1),    // 1: r4 += 1
+        enc(0x05, 0, 0, 4, 0),    // 2: goto 7
+        enc(0x07, 0, 0, 0, 100),  // 3: r0 += 100
+        enc(0x95, 0, 0, 0, 0),    // 4
+        enc(0xb7, 0, 0, 0, 9),    // 5
+        enc(0x95, 0, 0, 0, 0),    // 6
+        enc(0xb7, 0, 0, 0, 5),    // 7: r0 = 5
+        enc(0x05, 0, 0, -6, 0),   // 8: goto 3
+    ]);
+    for r3 in [0u64, 1] {
+        let mut regs = [0u64; 11];
+        regs[3] = r3;
+        check_against_interpreter("folded tail", &text, 0, regs, &numbered_bytes(1), &numbered_bytes(101));
+    }
+}
+
+#[test]
+fn issue16_entry_point_after_function_without_exit() {
+    // The function at 1 ends in a call, and the entry point 3 follows it directly.
+    let text = pack(&[
+        enc(0x95, 0, 0, 0, 0),    // 0
+        enc(0xb7, 6, 0, 0, 1),    // 1: r6 = 1
+        enc(0x85, 0, 0, 0, 8),    // 2: call 8
+        enc(0xb7, 7, 0, 0, 5),    // 3: entry: r7 = 5
+        enc(0x15, 3, 0, 1, 0),    // 4: if r3 == 0 goto 6
+        enc(0x85, 0, 0, 0, 1),    // 5: call 1
+        enc(0x07, 0, 0, 0, 42),   // 6: r0 += 42
+        enc(0x95, 0, 0, 0, 0),    // 7
+        enc(0xb7, 3, 0, 0, 0),    // 8: r3 = 0
+        enc(0x95, 0, 0, 0, 0),    // 9
+    ]);
+    for r3 in [0u64, 1] {
+        let mut regs = [0u64; 11];
+        regs[3] = r3;
+        check_against_interpreter("entry point", &text, 3, regs, &numbered_bytes(1), &numbered_bytes(101));
+    }
+}
+
+#[test]
+fn issue16_loop_exits_with_a_second_way_into_the_loop() {
+    // 8-byte copy loop 1..=7; block 7 is also entered from 0. The loop leaves to 8, the next block.
+    let copy = pack(&[
+        enc(0x15, 5, 0, 6, 1),    // 0: if r5 == 1 goto 7
+        enc(0x79, 7, 1, 0, 0),    // 1: r7 = [r1]
+        enc(0x7b, 2, 7, 0, 0),    // 2: [r2] = r7
+        enc(0x07, 1, 0, 0, 8),    // 3
+        enc(0x07, 2, 0, 0, 8),    // 4
+        enc(0x07, 4, 0, 0, 1),    // 5: r4 += 1
+        enc(0x3d, 4, 3, 1, 0),    // 6: if r4 >= r3 goto 8
+        enc(0x05, 0, 0, -7, 0),   // 7: goto 1
+        enc(0xbf, 0, 4, 0, 0),    // 8
+        enc(0x95, 0, 0, 0, 0),    // 9
+    ]);
+    // 8-byte compare loop 1..=7; block 4 is also entered from 0. A mismatch leaves to 8.
+    let compare = pack(&[
+        enc(0x15, 5, 0, 3, 1),    // 0: if r5 == 1 goto 4
+        enc(0x79, 6, 1, 0, 0),    // 1: r6 = [r1]
+        enc(0x79, 7, 2, 0, 0),    // 2: r7 = [r2]
+        enc(0x5d, 6, 7, 4, 0),    // 3: if r6 != r7 goto 8
+        enc(0x07, 1, 0, 0, 8),    // 4
+        enc(0x07, 2, 0, 0, 8),    // 5
+        enc(0x07, 4, 0, 0, 1),    // 6: r4 += 1
+        enc(0xad, 4, 3, -7, 0),   // 7: if r4 < r3 goto 1
+        enc(0xbf, 0, 4, 0, 0),    // 8
+        enc(0x95, 0, 0, 0, 0),    // 9
+    ]);
+    let left = numbered_bytes(1);
+    let mut right = left.clone();
+    right[41] ^= 0x80;
+    for (r3, r5) in [(1u64, 0u64), (4, 0), (7, 0), (7, 1)] {
+        let mut regs = [0u64; 11];
+        regs[3] = r3;
+        regs[5] = r5;
+        check_against_interpreter("copy loop", &copy, 0, regs, &left, &numbered_bytes(101));
+        check_against_interpreter("compare loop", &compare, 0, regs, &left, &right);
+    }
+}
+
+/// Random straight-line programs with side exits, made of the pieces that the block compiler fuses:
+/// length checks with instructions before their subtraction, derived pointers, and shared tails.
+#[test]
+fn issue16_random_fused_blocks_match_interpreter() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut pick = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) % n
+    };
+    for case in 0..4_000 {
+        let mut code: Vec<u64> = Vec::new();
+        let mut side_exits: Vec<usize> = Vec::new();
+        let mut tails: Vec<usize> = Vec::new();
+        for _ in 0..3 + pick(8) {
+            let data = 5 + pick(5) as u8;
+            let base = 1 + pick(2) as u8;
+            let any = [1, 2, 3, 4, 5, 6, 7, 8, 9][pick(9) as usize];
+            let off = 8 * pick(6) as i16;
+            match pick(8) {
+                0 | 1 => code.push(enc([0x79, 0x71][pick(2) as usize], data, base, off, 0)),
+                2 => code.push(enc([0x7b, 0x73][pick(2) as usize], base, data, off, 0)),
+                3 | 4 => {
+                    let len = 3 + pick(2) as u8;
+                    let k = 1 + pick(6) as i32;
+                    side_exits.push(code.len());
+                    code.push(enc(0xa5, len, 0, 0, k));
+                    match pick(4) {
+                        0 => {}
+                        1 => code.push(enc(0xbf, data, base, 0, 0)),
+                        2 => {
+                            code.push(enc(0xbf, data, base, 0, 0));
+                            code.push(enc(0x07, data, 0, 0, 8 * pick(4) as i32));
+                        }
+                        _ => {
+                            code.push(enc(0xbf, data, any, 0, 0));
+                            code.push(enc(0x0f, data, [data, any][pick(2) as usize], 0, 0));
+                        }
+                    }
+                    code.push(enc(0x07, len, 0, 0, -k));
+                    if pick(2) == 0 {
+                        code.push(enc(0x79, 5 + pick(5) as u8, data, 0, 0));
+                    }
+                }
+                5 => {
+                    side_exits.push(code.len());
+                    code.push(enc([0x15, 0x55, 0x25][pick(3) as usize], any, 0, 0, pick(4) as i32));
+                }
+                6 => {
+                    tails.push(code.len());
+                    code.push(enc(0x05, 0, 0, 0, 0));
+                }
+                _ => {
+                    code.push(enc(0xbf, data, base, 0, 0));
+                    code.push(enc(0x07, data, 0, 0, off as i32));
+                    code.push(enc(0x79, 5 + pick(5) as u8, data, 0, 0));
+                }
+            }
+        }
+        code.push(enc(0xb7, 0, 0, 0, 1));
+        code.push(enc(0x95, 0, 0, 0, 0));
+        let jump_to = |from: usize, to: usize| ((to as i16 - from as i16 - 1) as u16 as u64) << 16;
+        for at in side_exits {
+            if pick(3) != 0 || code.len() % 2 == 0 {
+                code[at] |= jump_to(at, code.len());
+                code.push(enc(0xb7, 0, 0, 0, 2 + at as i32));
+                code.push(enc(0x95, 0, 0, 0, 0));
+            } else {
+                code[at] |= jump_to(at, code.len() - 1);
+            }
+        }
+        for at in tails {
+            code[at] |= jump_to(at, code.len());
+            code.push(enc(0x07, 4, 0, 0, 1));
+            code.push(enc(0x05, 0, 0, 0, 0) | jump_to(code.len(), at + 1));
+        }
+        let text = pack(&code);
+        let mut regs = [0u64; 11];
+        regs[3] = pick(24);
+        regs[4] = pick(24);
+        for r in 5..10 {
+            regs[r] = [0, 1, A1 + 8, A2 + 16][pick(4) as usize];
+        }
+        check_against_interpreter(&format!("case {case}"), &text, 0, regs, &numbered_bytes(1), &numbered_bytes(101));
+    }
+}

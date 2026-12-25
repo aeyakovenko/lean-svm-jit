@@ -5158,7 +5158,8 @@ fn detect_callee_frame_kinds(
                 &MEM_RAX_PRESERVE_V0_LUT
             };
             while cur < max_end {
-                if cur > f_start && get_bit(call_targets, cur) {
+                // `entry_pc` starts a function too, and runs at call depth 0 without a pushed frame.
+                if cur > f_start && (cur == entry_pc || get_bit(call_targets, cur)) {
                     ok = false;
                     break;
                 }
@@ -15546,44 +15547,9 @@ fn try_emit_jlt_sub_fusion(
     }
 
     // Emit any intervening pure-ALU instructions (`p+1 .. p+1+gap`), preserving `mov+add` LEA fusion!
-    if gap == 2 {
-        let (ga, da, sa, _, _, _) = read_raw_insn(text, p + 1);
-        let (gb, db, sb, _, _, ib) = read_raw_insn(text, p + 2);
-        if ga == 0xbf && gb == 0x0f && da == db && sa < 10 && sb < 10 {
-            e.reserve_hot(12);
-            unsafe {
-                e.fast_lea_sib64(map_reg(da), map_reg(sa), map_reg(sb), 0, 0);
-            }
-            e.const_reg_val[da as usize] = None;
-            e.stack_reg_off[da as usize] = STACK_OFF_UNKNOWN;
-            e.vn_add_rr(da, sa, sb, 0);
-            e.svc_kill_reg(da);
-            if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == da) {
-                e.last_mem_rax = None;
-            }
-            return 4;
-        }
-        if ga == 0xbf && gb == 0x07 && da == db && sa < 10 && ib != 0 {
-            e.reserve_hot(12);
-            unsafe {
-                e.fast_lea_disp64(map_reg(da), map_reg(sa), ib);
-            }
-            e.const_reg_val[da as usize] = e.const_reg_val[sa as usize]
-                .map(|v| v.wrapping_add(sext32_to_64(ib)));
-            e.stack_reg_off[da as usize] = if e.stack_reg_off[sa as usize] != STACK_OFF_UNKNOWN {
-                e.stack_reg_off[sa as usize]
-                    .checked_add(ib)
-                    .unwrap_or(STACK_OFF_UNKNOWN)
-            } else {
-                STACK_OFF_UNKNOWN
-            };
-            e.vn_add_imm(da, sa, ib);
-            e.svc_kill_reg(da);
-            if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == da) {
-                e.last_mem_rax = None;
-            }
-            return 4;
-        }
+    // `try_emit_lea_fusion` owns the register checks and the RCE alias update for that pair.
+    if gap == 2 && try_emit_lea_fusion(cfg, text, p + 1, p + 3, 2, e) == 2 {
+        return 4;
     }
     for g in 0..gap {
         let _ = emit_sbpf_insn(
@@ -21630,6 +21596,9 @@ fn emit_loop_optimized_block(
     };
 
     let cold_slow_loop = e.eager && !e.cold_emit_mode;
+    // The fast loop's exits may fall through only if nothing else is emitted right behind it:
+    // no inline slow loop and no separate entry for block 2.
+    let exit_ft = if cold_slow_loop && !blk2_hot_entry { fallthrough_pc } else { None };
 
     // ---- 0. Optional 8-byte QWORD fast copy preamble for hoisted 1-byte or 8-byte `memcpy` loops ----
     // - When `elem_bytes == 8 && !has_tmp_regs`: runs ALL `N >= 1` qwords directly in a 4-insn loop
@@ -21796,7 +21765,7 @@ fn emit_loop_optimized_block(
         ]);
         e.jcc_hot(Cond::Ne, qloop_lbl);
         let done_tgt = plan.inverted_latch_exit.unwrap_or(exit_pc);
-        emit_loop_exit_transfer(e, done_tgt, if cold_slow_loop { fallthrough_pc } else { None });
+        emit_loop_exit_transfer(e, done_tgt, exit_ft);
     } else if let (Some(qc), Some(ee)) = (plan.qword_cmp, plan.early_exit) {
         let xv0 = map_reg(qc.v0_reg);
         let xv1 = map_reg(qc.v1_reg);
@@ -21887,7 +21856,7 @@ fn emit_loop_optimized_block(
             X64Insn::SubMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rdx),
             X64Insn::LoadSib64(xv1, Reg::Rcx, Reg::Rax, 0),
         ]);
-        emit_loop_exit_transfer(e, ee.target_pc, if cold_slow_loop { fallthrough_pc } else { None });
+        emit_loop_exit_transfer(e, ee.target_pc, exit_ft);
     } else {
     // ---- 1. FAST LOOP BODY (0 LBL_MEM calls, 1-insn SIB loads/stores, hoisted CU, pinned r10!) ----
     let fast_hot_off = e.hot.len() as u32;
@@ -22046,19 +22015,11 @@ fn emit_loop_optimized_block(
             ee.blk1_insns as i32
         };
         emit_early_exit_cu_deduct(e, early_adj);
-        emit_loop_exit_transfer(
-            e,
-            ee.target_pc,
-            if cold_slow_loop && !blk2_hot_entry { fallthrough_pc } else { None },
-        );
+        emit_loop_exit_transfer(e, ee.target_pc, exit_ft);
     } else if let Some(inv_exit_tgt) = plan.inverted_latch_exit {
-        emit_loop_exit_transfer(
-            e,
-            inv_exit_tgt,
-            if cold_slow_loop && !blk2_hot_entry { fallthrough_pc } else { None },
-        );
+        emit_loop_exit_transfer(e, inv_exit_tgt, exit_ft);
     } else {
-        emit_loop_exit_transfer(e, exit_pc, if cold_slow_loop { fallthrough_pc } else { None });
+        emit_loop_exit_transfer(e, exit_pc, exit_ft);
     }
     if let Some(pos) = fast_k_patch_pos {
         finish_streaming_block(e, fast_hot_off, start_pc, plan.insn_count, pos);
@@ -26341,9 +26302,11 @@ impl SbpfCompiledProgram {
             // unconditional terminator (`EXIT` or non-fallthrough `Ja`) so taken side-exits stay
             // on the SAME 4KiB iTLB page with 0 extra `jmp` instructions!
             if e.has_pending_warm_stubs() && sb_end > start_pc {
-                let last_pc = sb_end - 1;
+                // The last emitted instruction: a folded tail ends at `ep_end`, and its `Ja` may be
+                // a fallthrough into `ft` just like the block's own.
+                let last_pc = folded_exit.map_or(sb_end, |(_, ep_end, _)| ep_end) - 1;
                 let last_opc = text[last_pc * 8];
-                let can_flush = if folded_exit.is_some() || matches!(last_opc, 0x95 | 0x9d) {
+                let can_flush = if matches!(last_opc, 0x95 | 0x9d) {
                     true
                 } else if last_opc == 0x05 {
                     let o16 = i16::from_le_bytes([text[last_pc * 8 + 2], text[last_pc * 8 + 3]]);
