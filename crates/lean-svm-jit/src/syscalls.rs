@@ -268,6 +268,28 @@ pub const SYSCALL_HASHES: SyscallHashes = SyscallHashes::compute();
 
 /// Sentinel stored in `SyscallState::custom_error` when `sol_memcpy_` detects overlapping buffers.
 pub const SYSCALL_ERR_COPY_OVERLAPPING: u64 = u64::MAX - 1;
+/// A CPI is missing its program account, an instruction account or an account info.
+pub(crate) const SYSCALL_ERR_MISSING_ACCOUNT: u64 = u64::MAX - 2;
+/// The accounts a CPI passes do not balance.
+pub(crate) const SYSCALL_ERR_UNBALANCED: u64 = u64::MAX - 3;
+/// A CPI asks for a signer or writable privilege the caller does not have.
+pub(crate) const SYSCALL_ERR_PRIVILEGE: u64 = u64::MAX - 4;
+
+/// Agave rejects a typed guest pointer that is not aligned for its type ("Unaligned pointer").
+/// Guest regions are aligned on the host, so the guest address decides.
+fn unaligned(vaddr: u64, align: u64) -> bool {
+    vaddr % align != 0
+}
+
+/// Abort the syscall if any of the typed pointers is unaligned.
+macro_rules! require_aligned {
+    ($ctx:expr, $align:expr, $($vaddr:expr),+) => {
+        if $(unaligned($vaddr, $align))||+ {
+            $ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+    };
+}
 
 /// Unsigned, overflow-proof compute-unit deduction.
 /// Monotonically decreases `ctx.cu_remaining` (never wraps, never adds CUs for any `cost: u64`).
@@ -391,7 +413,10 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let msg = String::from_utf8_lossy(bytes);
+        let Ok(msg) = std::str::from_utf8(bytes) else {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        };
         state.logs.push(format!("Program log: {msg}"));
         ctx.regs[0] = 0;
         return 0;
@@ -448,6 +473,9 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
+        if count > 0 {
+            require_aligned!(ctx, 8, r1);
+        }
         let Some(fields_bytes) = translate_guest_slice(&ctx.regions, r1, hdr_bytes, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -560,6 +588,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             }
             d
         };
+        require_aligned!(ctx, 4, r4);
         let Some(res_out) = translate_guest_slice_mut(&ctx.regions, r4, 4) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -578,6 +607,9 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         // Exact Agave 4.x `SyscallHash`: `85 + sum_i max(10, slice_i.len / 2)`
         if !consume_cu(ctx, 85) {
             return 1;
+        }
+        if count > 0 {
+            require_aligned!(ctx, 8, r1);
         }
         let Some(vecs) = translate_guest_slice(&ctx.regions, r1, count.saturating_mul(16), false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
@@ -1035,6 +1067,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
+        require_aligned!(ctx, 8, r1);
         let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 40) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -1053,6 +1086,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
+        require_aligned!(ctx, 8, r1);
         let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 24) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -1072,6 +1106,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
+        require_aligned!(ctx, 8, r1);
         let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 40) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -1097,6 +1132,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
+        require_aligned!(ctx, 8, r1);
         let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 8) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -1115,6 +1151,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
+        require_aligned!(ctx, 16, r1);
         let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 96) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -1216,12 +1253,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         if r2 > 16 {
-            ctx.regs[0] = 1;
-            return 0;
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
         }
-        if hash == h.sol_try_find_pda && r2 > 15 {
-            ctx.regs[0] = 1;
-            return 0;
+        if r2 > 0 {
+            require_aligned!(ctx, 8, r1);
         }
         let seeds_len = r2 as usize;
         let Some(seed_hdrs) = translate_guest_slice(&ctx.regions, r1, seeds_len * 16, false) else {
@@ -1234,8 +1270,8 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             let ptr = u64::from_le_bytes(seed_hdrs[i * 16..i * 16 + 8].try_into().unwrap());
             let len = u64::from_le_bytes(seed_hdrs[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as usize;
             if len > 32 {
-                ctx.regs[0] = 1;
-                return 0;
+                ctx.exit_code = ExitCode::SyscallAbort as u32;
+                return 1;
             }
             let Some(s) = translate_guest_slice(&ctx.regions, ptr, len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
@@ -1265,6 +1301,14 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 ctx.regs[0] = 1;
             }
         } else {
+            // With 16 seeds the bump is one seed too many, so Agave tries all 255 bumps in vain.
+            if seeds_len == 16 {
+                if !consume_cu(ctx, 255 * 1500) {
+                    return 1;
+                }
+                ctx.regs[0] = 1;
+                return 0;
+            }
             // Exact Agave 4.x: charges `1500` CUs per bump iteration tried (255 down to `bump`)!
             let mut bump = 255u8;
             let mut found = None;
@@ -1292,6 +1336,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                         ctx.exit_code = ExitCode::AccessViolation as u32;
                         return 1;
                     };
+                    if r5 >= r4 && r5 - r4 < 32 {
+                        state.custom_error = Some(SYSCALL_ERR_COPY_OVERLAPPING);
+                        ctx.exit_code = ExitCode::SyscallAbort as u32;
+                        return 1;
+                    }
                     out.copy_from_slice(&pda);
                     let Some(bump_out) = translate_guest_slice_mut(&ctx.regions, r5, 1) else {
                         ctx.exit_code = ExitCode::AccessViolation as u32;
@@ -1341,14 +1390,17 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
-            out.copy_from_slice(&state.return_data.1[..copy_len]);
-            if r3 != 0 {
-                let Some(pid_out) = translate_guest_slice_mut(&ctx.regions, r3, 32) else {
-                    ctx.exit_code = ExitCode::AccessViolation as u32;
-                    return 1;
-                };
-                pid_out.copy_from_slice(&state.return_data.0);
+            let Some(pid_out) = translate_guest_slice_mut(&ctx.regions, r3, 32) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            if r1 < r3.saturating_add(32) && r3 < r1.saturating_add(copy_len as u64) {
+                state.custom_error = Some(SYSCALL_ERR_COPY_OVERLAPPING);
+                ctx.exit_code = ExitCode::SyscallAbort as u32;
+                return 1;
             }
+            out.copy_from_slice(&state.return_data.1[..copy_len]);
+            pid_out.copy_from_slice(&state.return_data.0);
         }
         ctx.regs[0] = total_len as u64;
         return 0;
@@ -1402,6 +1454,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             // SolInstruction (C ABI, 40 bytes):
             //   0..8: program_id_addr, 8..16: accounts_addr, 16..24: accounts_len,
             //   24..32: data_addr, 32..40: data_len
+            require_aligned!(ctx, 8, r1);
             let Some(ix_hdr) = translate_guest_slice(&ctx.regions, r1, 40, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
@@ -1442,6 +1495,9 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
+            if accs_len > 0 {
+                require_aligned!(ctx, 8, accs_addr);
+            }
             let Some(meta_bytes) = translate_guest_slice(&ctx.regions, accs_addr, meta_bytes_len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
@@ -1466,6 +1522,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             //   0..24: accounts StableVec (addr, cap, len)
             //   24..48: data StableVec (addr, cap, len)
             //   48..80: program_id (32 bytes)
+            require_aligned!(ctx, 8, r1);
             let Some(ix_hdr) = translate_guest_slice(&ctx.regions, r1, 80, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
@@ -1522,6 +1579,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         }
         let signer_sets_len = r5 as usize;
         if signer_sets_len > 0 {
+            require_aligned!(ctx, 8, r4);
             let Some(sets_bytes) =
                 translate_guest_slice(&ctx.regions, r4, signer_sets_len * 16, false)
             else {
@@ -1536,6 +1594,9 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                     return 1;
                 }
                 let s_len = s_len_u64 as usize;
+                if s_len > 0 {
+                    require_aligned!(ctx, 8, s_addr);
+                }
                 let Some(seed_hdrs) = translate_guest_slice(&ctx.regions, s_addr, s_len * 16, false) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
@@ -1577,42 +1638,95 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         // `data_len` VM addresses so pre-CPI reallocs are visible to the callee and post-CPI
         // reallocs/CreateAccount/Allocate mutations are synced back into the caller's slice!
         // Matches Agave `solana_program_runtime::cpi::{update_callee_account, update_caller_account}`.
+        let mut info_keys: Vec<[u8; 32]> = Vec::new();
         let mut caller_info_lens: Vec<([u8; 32], u64)> = Vec::new();
-        if account_infos_len > 0 && r2 != 0 {
+        if account_infos_len > 0 {
             let n_infos = account_infos_len as usize;
             let is_c_abi = hash == h.sol_invoke_signed_c;
             let stride = if is_c_abi { 56usize } else { 48usize };
-            if let Some(infos_bytes) =
-                translate_guest_slice(&ctx.regions, r2, n_infos * stride, false)
-            {
-                caller_info_lens.reserve(n_infos);
-                for i in 0..n_infos {
-                    let base = i * stride;
-                    let key_addr =
-                        u64::from_le_bytes(infos_bytes[base..base + 8].try_into().unwrap());
-                    let Some(pk_slice) = translate_guest_slice(&ctx.regions, key_addr, 32, false)
-                    else {
-                        continue;
-                    };
-                    let mut pk = [0u8; 32];
-                    pk.copy_from_slice(pk_slice);
-                    let data_len_addr = if is_c_abi {
-                        // `SolAccountInfo.data_len` is at offset +16
-                        r2.wrapping_add((base + 16) as u64)
-                    } else {
-                        // `AccountInfo.data` is `Rc<RefCell<&mut [u8]>>` at offset +16;
-                        // `RcBox` layout: strong (8) + weak (8) + borrow (8) + ptr (8) + len (8)
-                        let data_rc_addr = u64::from_le_bytes(
-                            infos_bytes[base + 16..base + 24].try_into().unwrap(),
-                        );
-                        data_rc_addr.wrapping_add(32)
-                    };
-                    if data_len_addr < crate::memory::MM_INPUT_START {
-                        caller_info_lens.push((pk, data_len_addr));
-                    }
+            require_aligned!(ctx, 8, r2);
+            let Some(infos_bytes) = translate_guest_slice(&ctx.regions, r2, n_infos * stride, false)
+            else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            info_keys.reserve(n_infos);
+            caller_info_lens.reserve(n_infos);
+            for i in 0..n_infos {
+                let base = i * stride;
+                let key_addr =
+                    u64::from_le_bytes(infos_bytes[base..base + 8].try_into().unwrap());
+                let Some(pk_slice) = translate_guest_slice(&ctx.regions, key_addr, 32, false)
+                else {
+                    ctx.exit_code = ExitCode::AccessViolation as u32;
+                    return 1;
+                };
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(pk_slice);
+                // Agave uses the first info of a key.
+                if info_keys.contains(&pk) {
+                    continue;
+                }
+                info_keys.push(pk);
+                let data_len_addr = if is_c_abi {
+                    // `SolAccountInfo.data_len` is at offset +16
+                    r2.wrapping_add((base + 16) as u64)
+                } else {
+                    // `AccountInfo.data` is `Rc<RefCell<&mut [u8]>>` at offset +16;
+                    // `RcBox` layout: strong (8) + weak (8) + borrow (8) + ptr (8) + len (8)
+                    let data_rc_addr = u64::from_le_bytes(
+                        infos_bytes[base + 16..base + 24].try_into().unwrap(),
+                    );
+                    data_rc_addr.wrapping_add(32)
+                };
+                if data_len_addr < crate::memory::MM_INPUT_START {
+                    caller_info_lens.push((pk, data_len_addr));
                 }
             }
         }
+
+        // Agave `prepare_next_instruction`, then `translate_accounts`, in that order: every account
+        // of the instruction is an account of the caller with enough privilege, so is the callee
+        // program, and each non-executable account has an info. Those are synced around the call.
+        let mut refusal = None;
+        for &(pk, req_signer, req_writable) in &cpi_metas {
+            let mut held = state.caller_accounts.iter().filter(|a| a.key == pk).peekable();
+            if held.peek().is_none() {
+                refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
+                break;
+            }
+            let (signer, writable) = held.fold((false, false), |(s, w), a| {
+                (s || a.is_signer, w || a.is_writable)
+            });
+            if (req_writable && !writable) || (req_signer && !signer && !pda_signers.contains(&pk)) {
+                refusal = Some(SYSCALL_ERR_PRIVILEGE);
+                break;
+            }
+        }
+        if refusal.is_none() && !state.caller_accounts.iter().any(|a| a.key == callee_pid) {
+            refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
+        }
+        let mut synced: Vec<[u8; 32]> = Vec::with_capacity(cpi_metas.len());
+        if refusal.is_none() {
+            for &(pk, _, _) in &cpi_metas {
+                if state.caller_accounts.iter().any(|a| a.key == pk && a.account.executable)
+                    || synced.contains(&pk)
+                {
+                    continue;
+                }
+                if !info_keys.contains(&pk) {
+                    refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
+                    break;
+                }
+                synced.push(pk);
+            }
+        }
+        if refusal.is_some() {
+            state.custom_error = refusal;
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        caller_info_lens.retain(|(pk, _)| synced.contains(pk));
 
         // Pre-CPI sync: if the caller resized a writable account via `AccountInfo::realloc`
         // (updating its heap `RefCell<&mut [u8]>` fat-pointer len before CPI), reflect that
@@ -1652,15 +1766,17 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             }
         }
 
-        // Enforce ALL Solana account security rules (readonly immutability, owner-only
-        // debit/data/owner change, 10 KiB realloc cap, exact lamport conservation) BEFORE CPI!
-        if crate::memory::deserialize_parameters(
+        // Copy the passed accounts into the runtime, checking the account rules on each and the
+        // lamport balance over all of them, before the call.
+        if let Err(e) = crate::memory::deserialize_accounts(
             &state.program_id,
             state.ser_input,
             state.caller_accounts,
-        )
-        .is_err()
-        {
+            Some(&synced),
+        ) {
+            if e == "UnbalancedInstruction" {
+                state.custom_error = Some(SYSCALL_ERR_UNBALANCED);
+            }
             ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
@@ -1686,6 +1802,10 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                         continue;
                     }
                     let acc = &state.caller_accounts[meta.original_index];
+                    // An account the call did not pass keeps the caller's pending changes.
+                    if !synced.contains(&acc.key) {
+                        continue;
+                    }
                     let len = acc.account.data.len();
                     if len
                         > meta

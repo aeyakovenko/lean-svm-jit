@@ -21,7 +21,7 @@ use crate::memory::{
 use crate::sbpf::{parse_elf, verify_loaded_elf, verify_program, VerifyError, Version};
 use crate::syscalls::{
     base58_encode, base64_encode, syscall_trampoline, ClockData, RentData, SyscallState,
-    SYSCALL_ERR_COPY_OVERLAPPING,
+    SYSCALL_ERR_COPY_OVERLAPPING, SYSCALL_ERR_MISSING_ACCOUNT, SYSCALL_ERR_UNBALANCED, SYSCALL_ERR_PRIVILEGE,
 };
 
 pub const DEFAULT_COMPUTE_BUDGET: u64 = 200_000;
@@ -849,7 +849,7 @@ impl SvmEngine {
         let mut cpi_closure = |callee_pid: &[u8; 32],
                                callee_data: &[u8],
                                cpi_metas: &[([u8; 32], bool, bool)],
-                               pda_signers: &[[u8; 32]],
+                               _pda_signers: &[[u8; 32]],
                                caller_accs: &mut [InvokeAccount],
                                cu_rem: &mut i64,
                                cpi_logs: &mut Vec<String>,
@@ -858,43 +858,21 @@ impl SvmEngine {
          -> Result<(), u64> {
             // Assemble callee accounts from caller accounts with privilege checks
             let mut callee_accs = Vec::with_capacity(cpi_metas.len());
-            let mut back_map: Vec<Option<usize>> = Vec::with_capacity(cpi_metas.len());
+            let mut back_map: Vec<usize> = Vec::with_capacity(cpi_metas.len());
 
             for &(pk, req_signer, req_writable) in cpi_metas {
                 if let Some(pos) = caller_accs.iter().position(|a| a.key == pk) {
-                    let caller_any_signer = caller_accs.iter().any(|a| a.key == pk && a.is_signer);
-                    let caller_any_writable = caller_accs.iter().any(|a| a.key == pk && a.is_writable);
-                    let is_pda_signer = pda_signers.contains(&pk);
-                    let eff_signer = caller_any_signer || is_pda_signer;
-                    if req_signer && !eff_signer {
-                        cpi_exec_err = Some(ExecError::PrivilegeEscalation);
-                        return Err(1);
-                    }
-                    if req_writable && !caller_any_writable {
-                        cpi_exec_err = Some(ExecError::PrivilegeEscalation);
-                        return Err(1);
-                    }
+                    // The syscall has checked presence and privileges.
                     callee_accs.push(InvokeAccount {
                         key: pk,
                         is_signer: req_signer,
                         is_writable: req_writable,
                         account: caller_accs[pos].account.clone(),
                     });
-                    back_map.push(Some(pos));
+                    back_map.push(pos);
                 } else {
-                    // Check if it's a read-only program or sysvar in `self.accounts`
-                    let acc = self.accounts.get(&pk).cloned().unwrap_or_default();
-                    if req_signer || req_writable {
-                        cpi_exec_err = Some(ExecError::PrivilegeEscalation);
-                        return Err(1);
-                    }
-                    callee_accs.push(InvokeAccount {
-                        key: pk,
-                        is_signer: false,
-                        is_writable: false,
-                        account: acc,
-                    });
-                    back_map.push(None);
+                    cpi_exec_err = Some(ExecError::MissingAccount);
+                    return Err(1);
                 }
             }
 
@@ -924,19 +902,15 @@ impl SvmEngine {
                 Ok(()) => {
                     // Deduplicate writeback by unique pubkey (all duplicate slots in `callee_accs`
                     // are already synchronized by `deserialize_parameters` or builtin duplicate-merge).
-                    for (i, mapped) in back_map.iter().enumerate() {
-                        if mapped.is_some() {
-                            let pk = callee_accs[i].key;
-                            if callee_accs[..i].iter().any(|prev| prev.key == pk) {
-                                continue;
-                            }
-                            let any_writable =
-                                callee_accs.iter().any(|a| a.key == pk && a.is_writable);
-                            if any_writable {
-                                for ca in caller_accs.iter_mut() {
-                                    if ca.key == pk {
-                                        ca.account = callee_accs[i].account.clone();
-                                    }
+                    for i in 0..back_map.len() {
+                        let pk = callee_accs[i].key;
+                        if callee_accs[..i].iter().any(|prev| prev.key == pk) {
+                            continue;
+                        }
+                        if callee_accs.iter().any(|a| a.key == pk && a.is_writable) {
+                            for ca in caller_accs.iter_mut() {
+                                if ca.key == pk {
+                                    ca.account = callee_accs[i].account.clone();
                                 }
                             }
                         }
@@ -1027,6 +1001,12 @@ impl SvmEngine {
                     Err(e)
                 } else if custom_err == Some(SYSCALL_ERR_COPY_OVERLAPPING) {
                     Err(ExecError::CopyOverlapping)
+                } else if custom_err == Some(SYSCALL_ERR_MISSING_ACCOUNT) {
+                    Err(ExecError::MissingAccount)
+                } else if custom_err == Some(SYSCALL_ERR_PRIVILEGE) {
+                    Err(ExecError::PrivilegeEscalation)
+                } else if custom_err == Some(SYSCALL_ERR_UNBALANCED) {
+                    Err(ExecError::RuntimeViolation("UnbalancedInstruction"))
                 } else if let Some(c) = custom_err {
                     Err(ExecError::from_program_return(c))
                 } else {
@@ -1214,10 +1194,24 @@ pub mod compat {
         }
 
         pub fn set_account(&mut self, pubkey: Address, account: Account) -> Result<(), ExecError> {
-            self.engine
-                .accounts
-                .insert(pubkey.to_bytes(), to_runtime_account(account));
+            self.store_account(pubkey.to_bytes(), to_runtime_account(account));
             Ok(())
+        }
+
+        fn charge_fee(&mut self, payer_key: [u8; 32], fee: u64) {
+            if let Some(mut payer) = self.engine.accounts.remove(&payer_key) {
+                payer.lamports = payer.lamports.saturating_sub(fee);
+                self.store_account(payer_key, payer);
+            }
+        }
+
+        /// Agave keeps no account with zero lamports, whatever data or owner it still has.
+        fn store_account(&mut self, key: [u8; 32], account: RuntimeAccount) {
+            if account.lamports == 0 {
+                self.engine.accounts.remove(&key);
+            } else {
+                self.engine.accounts.insert(key, account);
+            }
         }
 
         pub fn get_account(&self, pubkey: &Address) -> Option<Account> {
@@ -1430,9 +1424,7 @@ pub mod compat {
                         let consumed = (cu_budget as i64 - cu_remaining).max(0) as u64;
                         // Even on failed tx, fee payer pays fee if committed (Agave semantics)
                         if commit {
-                            if let Some(payer) = self.engine.accounts.get_mut(&payer_key) {
-                                payer.lamports = payer.lamports.saturating_sub(fee);
-                            }
+                            self.charge_fee(payer_key, fee);
                         }
                         return Err(FailedTransactionMetadata {
                             err,
@@ -1477,9 +1469,7 @@ pub mod compat {
                     idx as u8,
                 ) {
                     if commit {
-                        if let Some(payer) = self.engine.accounts.get_mut(&payer_key) {
-                            payer.lamports = payer.lamports.saturating_sub(fee);
-                        }
+                        self.charge_fee(payer_key, fee);
                     }
                     return Err(FailedTransactionMetadata {
                         err,
@@ -1503,11 +1493,7 @@ pub mod compat {
 
             if commit {
                 for (k, acc) in working {
-                    if acc.lamports == 0 && acc.data.is_empty() && !acc.executable {
-                        self.engine.accounts.remove(&k.to_bytes());
-                    } else {
-                        self.engine.accounts.insert(k.to_bytes(), acc);
-                    }
+                    self.store_account(k.to_bytes(), acc);
                 }
             }
 

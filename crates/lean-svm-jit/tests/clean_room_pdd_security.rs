@@ -1165,13 +1165,13 @@ fn test_syscalls_memcpy_overlap_pda16_cpi_shrink() {
         .invoke_instruction(&memmove_pid, &[], &mut [], &mut cu, &mut logs, &mut ret, 1)
         .unwrap();
 
-    // 8b. `sol_try_find_pda` with 16 seeds -> immediately returns `r0 = 1` charging only 1500 CU!
+    // 8b. `sol_try_find_pda` with 16 seeds -> the bump is a 17th seed, so all 255 bumps fail (`r0 = 1`).
     let mut heap = vec![0u8; 4096];
     let (halted, ec, cu_after, _, _) = run_direct_syscall(
         SYSCALL_HASHES.sol_try_find_pda,
-        10_000,
+        500_000,
         MM_HEAP_START,
-        16, // > 15!
+        16, // no room for the bump
         MM_HEAP_START + 512,
         MM_HEAP_START + 544,
         MM_HEAP_START + 576,
@@ -1179,11 +1179,16 @@ fn test_syscalls_memcpy_overlap_pda16_cpi_shrink() {
     );
     assert_eq!(halted, 0);
     assert_eq!(ec, ExitCode::Ok);
-    assert_eq!(cu_after, 10_000 - 1_500, "16-seed find_pda must reject immediately after 1500 CU!");
+    assert_eq!(cu_after, 500_000 - 256 * 1_500, "16-seed find_pda pays for every bump");
 
     // 8c. CPI post-sync shrinks account from 32 bytes (0xAA) to 8 bytes and zeroes tail `[8..32]`!
-    let mut caller_accs = vec![mk_acc([0x88; 32], 2_000_000, vec![0xAA; 32], [0x99; 32], false, true)];
     let callee_pid = [0x99; 32];
+    let mut program = mk_acc(callee_pid, 1, vec![], [0; 32], false, false);
+    program.account.executable = true;
+    let mut caller_accs = vec![
+        mk_acc([0x88; 32], 2_000_000, vec![0xAA; 32], [0x99; 32], false, true),
+        program,
+    ];
     let caller_pid = [0x98; 32];
     let mut ser = serialize_parameters_into(Vec::new(), &caller_pid, &caller_accs, &[]);
     let ser_len = ser.buffer.len() as u64;
@@ -1191,12 +1196,17 @@ fn test_syscalls_memcpy_overlap_pda16_cpi_shrink() {
     let data_off = ser.metas[0].data_off;
     assert_eq!(&ser.buffer[data_off..data_off + 32], &[0xAAu8; 32]);
 
-    // Build minimal SolInstruction (0 accounts, 0 data) in heap and mock CPI callback that shrinks acc0 to 8 bytes
+    // Build a SolInstruction naming acc0 (writable), with its account info, and no data in heap and mock CPI callback that shrinks acc0 to 8 bytes
     let mut heap2 = vec![0u8; 4096];
     heap2[64..96].copy_from_slice(&callee_pid);
     heap2[0..8].copy_from_slice(&(MM_HEAP_START + 64).to_le_bytes()); // program_id_addr
     heap2[8..16].copy_from_slice(&(MM_HEAP_START + 128).to_le_bytes()); // accounts_addr
-    heap2[16..24].copy_from_slice(&0u64.to_le_bytes()); // accounts_len
+    heap2[16..24].copy_from_slice(&1u64.to_le_bytes()); // accounts_len
+    heap2[128..136].copy_from_slice(&(MM_HEAP_START + 160).to_le_bytes()); // meta.pubkey_addr
+    heap2[136] = 1; // meta.is_writable
+    heap2[160..192].copy_from_slice(&[0x88; 32]);
+    heap2[200..208].copy_from_slice(&(MM_HEAP_START + 160).to_le_bytes()); // info.key_addr
+    heap2[216..224].copy_from_slice(&32u64.to_le_bytes()); // info.data_len
     heap2[24..32].copy_from_slice(&(MM_HEAP_START + 128).to_le_bytes()); // data_addr
     heap2[32..40].copy_from_slice(&0u64.to_le_bytes()); // data_len
 
@@ -1233,8 +1243,8 @@ fn test_syscalls_memcpy_overlap_pda16_cpi_shrink() {
     ctx.cu_remaining = 50_000;
     ctx.syscall_hash = SYSCALL_HASHES.sol_invoke_signed_c as u64;
     ctx.regs[1] = MM_HEAP_START;
-    ctx.regs[2] = MM_HEAP_START + 128;
-    ctx.regs[3] = 0;
+    ctx.regs[2] = MM_HEAP_START + 200;
+    ctx.regs[3] = 1;
     ctx.regs[4] = MM_HEAP_START + 128;
     ctx.regs[5] = 0;
     ctx.regions = [

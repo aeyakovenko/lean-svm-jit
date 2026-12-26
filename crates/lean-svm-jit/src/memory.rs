@@ -362,6 +362,20 @@ pub fn deserialize_parameters(
     ser: &SerializedInput,
     accounts: &mut [InvokeAccount],
 ) -> Result<(), &'static str> {
+    deserialize_accounts(program_id, ser, accounts, None)
+}
+
+/// [`deserialize_parameters`] limited to the keys in `only` (all accounts when `None`).
+///
+/// Before a CPI, Agave copies back only the accounts the call passes. Every other account keeps the
+/// runtime's state, so its pending changes are judged later, and lamports moved between a passed and
+/// an unpassed account leave the transaction unbalanced: `UnbalancedInstruction`.
+pub(crate) fn deserialize_accounts(
+    program_id: &[u8; 32],
+    ser: &SerializedInput,
+    accounts: &mut [InvokeAccount],
+    only: Option<&[[u8; 32]]>,
+) -> Result<(), &'static str> {
     let mut pre_lamports_sum: u128 = 0;
     let mut post_lamports_sum: u128 = 0;
     let mut dirty_mask: u64 = 0;
@@ -378,6 +392,10 @@ pub fn deserialize_parameters(
         }
         let acc = &accounts[meta.original_index];
         pre_lamports_sum += acc.account.lamports as u128;
+        if only.is_some_and(|keys| !keys.contains(&acc.key)) {
+            post_lamports_sum += acc.account.lamports as u128;
+            continue;
+        }
 
         let new_lamports = u64::from_le_bytes(
             ser.buffer[meta.lamports_off..meta.lamports_off + 8]
@@ -441,6 +459,9 @@ pub fn deserialize_parameters(
             continue;
         }
         let acc = &mut accounts[meta.original_index];
+        if only.is_some_and(|keys| !keys.contains(&acc.key)) {
+            continue;
+        }
         let new_lamports = u64::from_le_bytes(
             ser.buffer[meta.lamports_off..meta.lamports_off + 8]
                 .try_into()
