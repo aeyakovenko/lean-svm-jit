@@ -260,11 +260,26 @@ fn make_cpi_caller_program(
     code.push(insn(0xb7, 2, 0, 0, 12));
     code.push(insn(0x7b, 10, 2, -80, 0));
 
-    // Call `sol_invoke_signed_c(r1 = r10 - 112, r2 = 0, r3 = 0, r4 = 0, r5 = 0)`
+    // Two SolAccountInfo (56 bytes each) at [r10 - 224]: a CPI needs one per account.
+    for (i, key_off) in [acc0_key_off, acc1_key_off].into_iter().enumerate() {
+        let at = -224 + 56 * i as i16;
+        // key, lamports, data, owner
+        for (field, off) in [(0, key_off), (8, key_off + 64), (24, key_off + 80), (32, key_off + 32)] {
+            code.push(insn(0xbf, 2, 1, 0, 0));
+            code.push(insn(0x07, 2, 0, 0, off));
+            code.push(insn(0x7b, 10, 2, at + field, 0));
+        }
+        for field in [16, 40, 48] {
+            code.push(insn(0x7a, 10, 0, at + field, 0)); // data_len, rent_epoch, flags
+        }
+    }
+
+    // Call `sol_invoke_signed_c(r1 = r10 - 112, r2 = r10 - 224, r3 = 2, r4 = 0, r5 = 0)`
     code.push(insn(0xbf, 1, 10, 0, 0));
     code.push(insn(0x07, 1, 0, 0, -112));
-    code.push(insn(0xb7, 2, 0, 0, 0));
-    code.push(insn(0xb7, 3, 0, 0, 0));
+    code.push(insn(0xbf, 2, 10, 0, 0));
+    code.push(insn(0x07, 2, 0, 0, -224));
+    code.push(insn(0xb7, 3, 0, 0, 2));
     code.push(insn(0xb7, 4, 0, 0, 0));
     code.push(insn(0xb7, 5, 0, 0, 0));
     let hash = murmur3_32(b"sol_invoke_signed_c") as i32;
