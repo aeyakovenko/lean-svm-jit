@@ -30,6 +30,7 @@ solana-transaction = { version = "4", optional = true }
 
 [dev-dependencies]
 litesvm = "0.18.2"
+agave-feature-set = "4"
 solana-keypair = "3"
 
 [[test]]
@@ -86,4 +87,8 @@ required-features = ["litesvm-compat"]
 
 [[test]]
 name = "agave_runtime_parity"
+required-features = ["litesvm-compat"]
+
+[[test]]
+name = "account_pointers"
 required-features = ["litesvm-compat"]
