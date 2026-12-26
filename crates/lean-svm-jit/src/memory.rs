@@ -80,6 +80,15 @@ fn align_up(x: usize, align: usize) -> usize {
     (x + align - 1) & !(align - 1)
 }
 
+/// Guest address of the record of account `idx`, or of its first copy if it is a duplicate, as listed
+/// after the program id per SIMD-0449 (`direct_account_pointers_in_program_input`).
+#[inline]
+fn account_record_vaddr(metas: &[SerializedAccountMeta], idx: usize) -> u64 {
+    let first = metas[idx].duplicate_of.unwrap_or(idx);
+    // Marker, flags and padding (8 bytes), key and owner come before the lamports.
+    MM_INPUT_START + (metas[first].lamports_off - 72) as u64
+}
+
 /// Serialize accounts, instruction data, and `program_id` into Solana's exact BPF input ABI.
 pub fn serialize_parameters(
     program_id: &[u8; 32],
@@ -103,7 +112,7 @@ pub fn serialize_parameters_into(
         + ix_data.len()
         + accounts
             .iter()
-            .map(|a| 128 + a.account.data.len() + MAX_PERMITTED_DATA_INCREASE)
+            .map(|a| 136 + a.account.data.len() + MAX_PERMITTED_DATA_INCREASE)
             .sum::<usize>();
     if buf.capacity() < est {
         buf.reserve(est - buf.capacity());
@@ -188,6 +197,11 @@ pub fn serialize_parameters_into(
     buf.extend_from_slice(ix_data);
     // Program ID (32 bytes)
     buf.extend_from_slice(program_id);
+    // SIMD-0449: the address of each account's record, 8-byte aligned
+    buf.resize(align_up(buf.len(), BPF_ALIGN_OF_U128), 0);
+    for idx in 0..metas.len() {
+        buf.extend_from_slice(&account_record_vaddr(&metas, idx).to_le_bytes());
+    }
 
     let used_len = buf.len();
     SerializedInput {
@@ -226,6 +240,9 @@ pub fn serialize_parameters_zeroed_buf(
         }
     }
     total += 8 + ix_data.len() + 32;
+    // SIMD-0449: the address of each account's record, 8-byte aligned
+    let pointers_off = align_up(total, BPF_ALIGN_OF_U128);
+    total = pointers_off + 8 * accounts.len();
     if buf.len() < total {
         buf.resize(total, 0);
     }
@@ -302,7 +319,11 @@ pub fn serialize_parameters_zeroed_buf(
     }
     let pid_off = ix_data_off + ix_data.len();
     buf[pid_off..pid_off + 32].copy_from_slice(program_id);
-    debug_assert_eq!(pid_off + 32, total);
+    for idx in 0..metas.len() {
+        let at = pointers_off + 8 * idx;
+        buf[at..at + 8].copy_from_slice(&account_record_vaddr(&metas, idx).to_le_bytes());
+    }
+    debug_assert_eq!(align_up(pid_off + 32, BPF_ALIGN_OF_U128), pointers_off);
 
     SerializedInput {
         buffer: buf,
