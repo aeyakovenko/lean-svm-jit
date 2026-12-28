@@ -2,12 +2,15 @@
 //! recent blockhash, `ComputeBudget` instructions and the fee.
 
 use crate::builtins::{
-    durable_nonce_from_blockhash, parse_nonce_state, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID,
+    durable_nonce_from_blockhash, parse_nonce_state, verify_ed25519_precompile,
+    ADDRESS_LOOKUP_TABLE_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID,
     SYSTEM_PROGRAM_ID,
 };
 use crate::runtime::{
     BuiltinError, ExecError, SvmEngine, DEFAULT_FEE_PER_SIG, MAX_COMPUTE_BUDGET,
 };
+use solana_address::Address;
+use solana_message::VersionedMessage;
 use solana_transaction::versioned::VersionedTransaction;
 
 /// Executed transactions remembered for the replay check (`litesvm`'s default).
@@ -30,17 +33,183 @@ pub(crate) struct Budget {
     pub heap_size: Option<usize>,
 }
 
-/// Signature count, index bounds and unique account keys. Later code indexes on these.
+const LOOKUP_TABLE_META_SIZE: usize = 56;
+const SLOT_HASHES_MAX_ENTRIES: u64 = 512;
+
+pub(crate) struct ResolvedAccounts {
+    pub keys: Vec<Address>,
+    pub static_len: usize,
+    pub loaded_writable_len: usize,
+}
+
+impl ResolvedAccounts {
+    pub fn is_signer(&self, msg: &VersionedMessage, idx: usize) -> bool {
+        idx < self.static_len && msg.is_signer(idx)
+    }
+
+    pub fn is_writable(&self, msg: &VersionedMessage, idx: usize) -> bool {
+        if idx < self.static_len {
+            msg.is_maybe_writable_with_reserved_addresses(
+                idx,
+                None::<&std::collections::HashSet<Address>>,
+            )
+        } else if idx < self.static_len + self.loaded_writable_len {
+            !is_reserved_readonly_address(&self.keys[idx].to_bytes())
+        } else {
+            false
+        }
+    }
+}
+
+fn is_reserved_readonly_address(key: &[u8; 32]) -> bool {
+    crate::builtins::is_builtin_program(key)
+        || *key == crate::builtins::SYSVAR_CLOCK_ID
+        || *key == crate::builtins::SYSVAR_RENT_ID
+        || *key == crate::builtins::SYSVAR_OWNER_ID
+        || *key == SECP256K1_PROGRAM_ID
+        || *key == SECP256R1_PROGRAM_ID
+}
+
+/// Signature count, static index bounds and unique static account keys.
 pub(crate) fn check_form(tx: &VersionedTransaction) -> Result<(), ExecError> {
     tx.sanitize().map_err(|_| ExecError::SanitizeFailure)?;
     let keys = tx.message.static_account_keys();
-    if keys.len() > MAX_ACCOUNT_LOCKS {
-        return Err(ExecError::RuntimeViolation("too many account locks"));
+    let loaded_total: usize = tx
+        .message
+        .address_table_lookups()
+        .map(|ls| {
+            ls.iter()
+                .map(|l| l.writable_indexes.len() + l.readonly_indexes.len())
+                .sum()
+        })
+        .unwrap_or(0);
+    if keys.len().saturating_add(loaded_total) > MAX_ACCOUNT_LOCKS {
+        return Err(ExecError::TooManyAccountLocks);
     }
     if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
         return Err(ExecError::AccountLoadedTwice);
     }
     Ok(())
+}
+
+/// Pre-execution precompile verification (0 fee charged on failure, full cross-instruction `tx_ix_datas`).
+pub(crate) fn verify_precompiles(tx: &VersionedTransaction) -> Result<(), ExecError> {
+    let keys = tx.message.static_account_keys();
+    let ixs = tx.message.instructions();
+    let tx_ix_datas: Vec<&[u8]> = ixs.iter().map(|ix| ix.data.as_slice()).collect();
+    for (idx, ix) in ixs.iter().enumerate() {
+        let program = keys[ix.program_id_index as usize].to_bytes();
+        if program == ED25519_PROGRAM_ID {
+            if let Err(code) = verify_ed25519_precompile(&ix.data, &tx_ix_datas) {
+                return Err(ExecError::InstructionError(
+                    idx as u8,
+                    Box::new(ExecError::from_program_return(code)),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve V0 Address Lookup Tables against `engine.accounts` in exact Agave order:
+/// `[static_keys..., loaded_writable..., loaded_readonly...]`.
+pub(crate) fn resolve_accounts(
+    tx: &VersionedTransaction,
+    engine: &SvmEngine,
+) -> Result<ResolvedAccounts, ExecError> {
+    let static_keys = tx.message.static_account_keys();
+    let static_len = static_keys.len();
+    let mut keys = static_keys.to_vec();
+    let mut loaded_writable = Vec::new();
+    let mut loaded_readonly = Vec::new();
+
+    if let Some(lookups) = tx.message.address_table_lookups() {
+        let current_slot = engine.clock.slot;
+        for lookup in lookups {
+            let Some(acc) = engine.accounts.get(&lookup.account_key.to_bytes()) else {
+                return Err(ExecError::AddressLookupTableNotFound);
+            };
+            if acc.lamports == 0 {
+                return Err(ExecError::AddressLookupTableNotFound);
+            }
+            if acc.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+                return Err(ExecError::InvalidAddressLookupTableOwner);
+            }
+            let data = &acc.data;
+            if data.len() < LOOKUP_TABLE_META_SIZE
+                || (data.len() - LOOKUP_TABLE_META_SIZE) % 32 != 0
+            {
+                return Err(ExecError::InvalidAddressLookupTableData);
+            }
+            let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+            if disc != 1 || data[21] > 1 {
+                return Err(ExecError::InvalidAddressLookupTableData);
+            }
+            let deactivation_slot = u64::from_le_bytes(data[4..12].try_into().unwrap());
+            let last_extended_slot = u64::from_le_bytes(data[12..20].try_into().unwrap());
+            let last_extended_start = data[20] as usize;
+            let total_addrs = (data.len() - LOOKUP_TABLE_META_SIZE) / 32;
+
+            let is_deactivated_expired = deactivation_slot != u64::MAX
+                && current_slot > deactivation_slot
+                && current_slot.saturating_sub(deactivation_slot) > SLOT_HASHES_MAX_ENTRIES;
+            if is_deactivated_expired || deactivation_slot == current_slot {
+                if !lookup.writable_indexes.is_empty() || !lookup.readonly_indexes.is_empty() {
+                    return Err(ExecError::InvalidAddressLookupTableIndex);
+                }
+            }
+            let active_len = if last_extended_slot == current_slot {
+                last_extended_start.min(total_addrs)
+            } else if last_extended_slot > current_slot {
+                0
+            } else {
+                total_addrs
+            };
+
+            let read_addr = |table_idx: u8| -> Result<Address, ExecError> {
+                let i = table_idx as usize;
+                if i >= active_len {
+                    return Err(ExecError::InvalidAddressLookupTableIndex);
+                }
+                let off = LOOKUP_TABLE_META_SIZE + i * 32;
+                let mut raw = [0u8; 32];
+                raw.copy_from_slice(&data[off..off + 32]);
+                Ok(Address::new_from_array(raw))
+            };
+
+            for &w_idx in &lookup.writable_indexes {
+                loaded_writable.push(read_addr(w_idx)?);
+            }
+            for &r_idx in &lookup.readonly_indexes {
+                loaded_readonly.push(read_addr(r_idx)?);
+            }
+        }
+    }
+
+    let loaded_writable_len = loaded_writable.len();
+    keys.extend(loaded_writable);
+    keys.extend(loaded_readonly);
+
+    if keys.len() > MAX_ACCOUNT_LOCKS {
+        return Err(ExecError::TooManyAccountLocks);
+    }
+    if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
+        return Err(ExecError::AccountLoadedTwice);
+    }
+
+    for ix in tx.message.instructions() {
+        if (ix.program_id_index as usize) >= static_len
+            || ix.accounts.iter().any(|&a| (a as usize) >= keys.len())
+        {
+            return Err(ExecError::SanitizeFailure);
+        }
+    }
+
+    Ok(ResolvedAccounts {
+        keys,
+        static_len,
+        loaded_writable_len,
+    })
 }
 
 pub(crate) fn verify_signatures(tx: &VersionedTransaction) -> Result<(), ExecError> {
@@ -85,7 +254,9 @@ fn advances_nonce(tx: &VersionedTransaction, engine: &SvmEngine, recent: &[u8; 3
         return false;
     };
     let nonce_index = nonce_index as usize;
-    if keys[first.program_id_index as usize].to_bytes() != SYSTEM_PROGRAM_ID
+    if nonce_index >= keys.len()
+        || (first.program_id_index as usize) >= keys.len()
+        || keys[first.program_id_index as usize].to_bytes() != SYSTEM_PROGRAM_ID
         || first.data.get(..4) != Some(&4u32.to_le_bytes()[..])
         || !message.is_maybe_writable_with_reserved_addresses(
             nonce_index,
@@ -106,7 +277,8 @@ fn advances_nonce(tx: &VersionedTransaction, engine: &SvmEngine, recent: &[u8; 3
     !legacy
         && nonce == *recent
         && first.accounts.iter().any(|&i| {
-            message.is_signer(i as usize) && keys[i as usize].to_bytes() == authority
+            let idx = i as usize;
+            idx < keys.len() && message.is_signer(idx) && keys[idx].to_bytes() == authority
         })
 }
 

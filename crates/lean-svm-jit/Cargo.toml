@@ -24,7 +24,7 @@ solana-account = { version = "4", optional = true }
 solana-address = { version = "~2.7.0", optional = true }
 solana-clock = { version = "3", optional = true }
 solana-instruction = { version = "3", optional = true }
-solana-message = { version = "4", optional = true }
+solana-message = { version = "4", features = ["wincode"], optional = true }
 solana-signer = { version = "3", optional = true }
 solana-transaction = { version = "4", optional = true }
 
@@ -91,4 +91,8 @@ required-features = ["litesvm-compat"]
 
 [[test]]
 name = "transaction_checks"
+required-features = ["litesvm-compat"]
+
+[[test]]
+name = "v0_alt_and_ed25519_precompile_diff"
 required-features = ["litesvm-compat"]

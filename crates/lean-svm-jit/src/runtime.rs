@@ -93,6 +93,12 @@ pub enum ExecError {
     AlreadyProcessed,
     SanitizeFailure,
     AccountLoadedTwice,
+    TooManyAccountLocks,
+    AddressLookupTableNotFound,
+    InvalidAddressLookupTableOwner,
+    InvalidAddressLookupTableData,
+    InvalidAddressLookupTableIndex,
+    InstructionError(u8, Box<ExecError>),
     DuplicateInstruction(u8),
     InvalidProgramForExecution,
     InvalidLoadedAccountsDataSizeLimit,
@@ -599,8 +605,39 @@ impl SvmEngine {
         return_data: &mut ([u8; 32], Vec<u8>),
         stack_height: usize,
     ) -> Result<(), ExecError> {
+        self.invoke_instruction_with_tx_ixs(
+            program_id,
+            ix_data,
+            accounts,
+            cu_remaining,
+            logs,
+            return_data,
+            stack_height,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn invoke_instruction_with_tx_ixs(
+        &mut self,
+        program_id: &[u8; 32],
+        ix_data: &[u8],
+        accounts: &mut [InvokeAccount],
+        cu_remaining: &mut i64,
+        logs: &mut Vec<String>,
+        return_data: &mut ([u8; 32], Vec<u8>),
+        stack_height: usize,
+        tx_ix_datas: &[&[u8]],
+    ) -> Result<(), ExecError> {
         // Solana clears return data at the start of every instruction / CPI invocation
         return_data.1.clear();
+        if stack_height > 1
+            && (*program_id == ED25519_PROGRAM_ID
+                || *program_id == COMPUTE_BUDGET_PROGRAM_ID
+                || *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID)
+        {
+            return Err(ExecError::InvalidProgramForExecution);
+        }
         // Built-in programs (System, ComputeBudget, Token-2022/ATA fallbacks) when no ELF is deployed.
         // Handles duplicate instruction account keys cleanly (0 heap allocs on the non-duplicate fast path!).
         if !self.programs.contains_key(program_id) && is_builtin_program(program_id) {
@@ -667,7 +704,7 @@ impl SvmEngine {
                 &self.blockhash,
                 self.clock.slot,
                 &self.rent,
-                &[],
+                tx_ix_datas,
             )?;
             if let Some(pre) = pre_snap {
                 // Merge net lamport deltas and data/owner updates across duplicate positions so
@@ -1297,13 +1334,15 @@ pub mod compat {
             transaction::check_form(&tx).map_err(rejected)?;
             if self.sigverify {
                 transaction::verify_signatures(&tx).map_err(rejected)?;
+                transaction::verify_precompiles(&tx).map_err(rejected)?;
             }
+            let budget = transaction::compute_budget(&tx).map_err(rejected)?;
+            let resolved = transaction::resolve_accounts(&tx, &self.engine).map_err(rejected)?;
             if self.blockhash_check {
                 transaction::check_blockhash(&tx, &self.engine).map_err(rejected)?;
             }
             let msg = &tx.message;
-            let keys: &[Address] = msg.static_account_keys();
-            let budget = transaction::compute_budget(&tx).map_err(rejected)?;
+            let keys: &[Address] = &resolved.keys;
             let signature = <[u8; 64]>::from(tx.signatures[0]);
             if self.sigverify && self.history.contains(&signature) {
                 return Err(rejected(ExecError::AlreadyProcessed));
@@ -1401,6 +1440,8 @@ pub mod compat {
                 self.history.push_back(signature);
             }
 
+            let tx_ix_datas: Vec<&[u8]> = compiled_ixs.iter().map(|ix| ix.data.as_slice()).collect();
+
             for ci in compiled_ixs {
                 let prog_id = keys[ci.program_id_index as usize].to_bytes();
                 let mut ix_accs: Vec<InvokeAccount> = ci
@@ -1410,17 +1451,14 @@ pub mod compat {
                         let i = idx as usize;
                         InvokeAccount {
                             key: keys[i].to_bytes(),
-                            is_signer: msg.is_signer(i),
-                            is_writable: msg.is_maybe_writable_with_reserved_addresses(
-                                i,
-                                None::<&std::collections::HashSet<Address>>,
-                            ),
+                            is_signer: resolved.is_signer(msg, i),
+                            is_writable: resolved.is_writable(msg, i),
                             account: working[i].1.clone(),
                         }
                     })
                     .collect();
 
-                let res = self.engine.invoke_instruction(
+                let res = self.engine.invoke_instruction_with_tx_ixs(
                     &prog_id,
                     &ci.data,
                     &mut ix_accs,
@@ -1428,6 +1466,7 @@ pub mod compat {
                     &mut logs,
                     &mut return_data,
                     1,
+                    &tx_ix_datas,
                 );
 
                 match res {
@@ -1481,11 +1520,7 @@ pub mod compat {
             // (exempting the Solana incinerator). On violation, roll back account mutations while
             // preserving fee withdrawal (when `commit`), logs, and compute units consumed.
             for (idx, (key, acc)) in working.iter().enumerate() {
-                let is_writable = msg.is_maybe_writable_with_reserved_addresses(
-                    idx,
-                    None::<&std::collections::HashSet<Address>>,
-                );
-                if !is_writable {
+                if !resolved.is_writable(msg, idx) {
                     continue;
                 }
                 let post_rent = pre_rent_states[idx].post_exec_rent_state(
