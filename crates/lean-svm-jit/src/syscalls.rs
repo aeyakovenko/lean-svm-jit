@@ -124,6 +124,7 @@ pub struct SyscallState<'a> {
     pub stack_height: usize,
     pub clock: ClockData,
     pub rent: RentData,
+    pub slot_hashes: Option<std::sync::Arc<[u8]>>,
     pub logs: &'a mut Vec<String>,
     pub return_data: &'a mut ([u8; 32], Vec<u8>),
     pub caller_accounts: &'a mut [InvokeAccount],
@@ -1171,13 +1172,8 @@ unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32
         } else if id == crate::builtins::SYSVAR_LAST_RESTART_SLOT_ID {
             // Bincode LastRestartSlot::default() (8 bytes)
             0u64.to_le_bytes().to_vec()
-        } else if id == crate::builtins::SYSVAR_SLOT_HASHES_ID {
-            // Bincode SlotHashes: count=1, entry=(slot, zero_hash) (48 bytes, matches LiteSVM default)
-            let mut b = Vec::with_capacity(48);
-            b.extend_from_slice(&1u64.to_le_bytes());
-            b.extend_from_slice(&state.clock.slot.to_le_bytes());
-            b.extend_from_slice(&[0u8; 32]);
-            b
+        } else if let Some(hashes) = state.slot_hashes.as_deref().filter(|_| id == crate::builtins::SYSVAR_SLOT_HASHES_ID) {
+            hashes.to_vec()
         } else if id == crate::builtins::SYSVAR_STAKE_HISTORY_ID {
             // Bincode StakeHistory::default() (count=0, 8 bytes)
             0u64.to_le_bytes().to_vec()

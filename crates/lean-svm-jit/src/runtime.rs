@@ -1,16 +1,17 @@
 //! Core zero-dependency Solana SVM execution engine (`SvmEngine`) and drop-in
 //! `LiteSVM` API wrapper (`#[cfg(feature = "litesvm-compat")]`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::builtins::{
-    changed_program, execute_builtin_typed, is_builtin_program, program_code, programdata_of, ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ATA_PROGRAM_ID,
+    changed_program, execute_builtin_typed, is_builtin_program, program_code, programdata_of, ADDRESS_LOOKUP_TABLE_PROGRAM_ELF, ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+    ATA_PROGRAM_ID,
     BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID, INCINERATOR_ID,
     PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_ATA_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ELF,
     SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
-    SYSVAR_OWNER_ID, SYSVAR_RENT_ID,
+    SYSVAR_OWNER_ID, SYSVAR_RENT_ID, SYSVAR_SLOT_HASHES_ID,
 };
 use crate::crypto::Sha256;
 use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
@@ -340,6 +341,42 @@ fn bundled_ata_program(mode: JitMode) -> Arc<JitProgram> {
     .clone()
 }
 
+/// Cached compiled Address Lookup Table program, as [`bundled_ata_program`].
+fn bundled_lookup_table_program(mode: JitMode) -> Arc<JitProgram> {
+    static TABLE_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    static TABLE_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    let slot = match mode {
+        JitMode::OnTheFly => &TABLE_ONTHEFLY,
+        JitMode::Eager => &TABLE_EAGER,
+    };
+    slot.get_or_init(|| {
+        let elf = parse_elf(ADDRESS_LOOKUP_TABLE_PROGRAM_ELF)
+            .expect("bundled address_lookup_table.so must be valid ELF");
+        let verified = verify_loaded_elf(&elf)
+            .expect("bundled address_lookup_table.so must pass sBPF verification");
+        let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, mode)
+            .expect("bundled address_lookup_table.so must JIT-compile cleanly");
+        Arc::new(jit_prog)
+    })
+    .clone()
+}
+
+/// The slots that the `SlotHashes` sysvar keeps, and the length of its account.
+const SLOT_HASHES_MAX: usize = 512;
+const SLOT_HASHES_LEN: usize = 8 + SLOT_HASHES_MAX * 40;
+
+/// The bytes of the `SlotHashes` sysvar; `entries` from the newest slot to the oldest.
+fn slot_hashes_data(entries: &[(u64, [u8; 32])]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(SLOT_HASHES_LEN);
+    data.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for (slot, hash) in entries {
+        data.extend_from_slice(&slot.to_le_bytes());
+        data.extend_from_slice(hash);
+    }
+    data.resize(data.len().max(SLOT_HASHES_LEN), 0);
+    data
+}
+
 /// Core zero-dependency transaction & program execution engine (usable directly in a validator
 /// with `--no-default-features` — zero external Cargo dependencies!).
 pub struct SvmEngine {
@@ -360,6 +397,9 @@ pub struct SvmEngine {
     custom_spl_token: bool,
     custom_spl_token_2022: bool,
     custom_ata: bool,
+    custom_lookup_table: bool,
+    /// What `sol_get_sysvar` gives for `SlotHashes`: the data of its account.
+    slot_hashes: Option<Arc<[u8]>>,
     stack_pool: Vec<Vec<u8>>,
     heap_pool: Vec<Vec<u8>>,
     input_pool: Vec<Vec<u8>>,
@@ -391,6 +431,8 @@ impl SvmEngine {
             custom_spl_token: false,
             custom_spl_token_2022: false,
             custom_ata: false,
+            custom_lookup_table: false,
+            slot_hashes: None,
             stack_pool: Vec::new(),
             heap_pool: Vec::new(),
             input_pool: Vec::new(),
@@ -398,9 +440,11 @@ impl SvmEngine {
         };
         engine.blockhash = Sha256::hash_slices(&[b"lean-svm-jit-genesis-blockhash"]);
         engine.sync_sysvar_accounts();
+        engine.set_slot_hashes(slot_hashes_data(&[(engine.clock.slot, engine.blockhash)]));
         engine.install_bundled_spl_token(engine.jit_mode);
         engine.install_bundled_spl_token_2022(engine.jit_mode);
         engine.install_bundled_ata(engine.jit_mode);
+        engine.install_bundled_lookup_table(engine.jit_mode);
         engine
     }
 
@@ -423,6 +467,10 @@ impl SvmEngine {
             if !self.custom_ata {
                 self.programs
                     .insert(ATA_PROGRAM_ID, bundled_ata_program(mode));
+            }
+            if !self.custom_lookup_table {
+                self.programs
+                    .insert(ADDRESS_LOOKUP_TABLE_PROGRAM_ID, bundled_lookup_table_program(mode));
             }
         }
     }
@@ -484,6 +532,25 @@ impl SvmEngine {
         );
     }
 
+    fn install_bundled_lookup_table(&mut self, mode: JitMode) {
+        self.programs
+            .insert(ADDRESS_LOOKUP_TABLE_PROGRAM_ID, bundled_lookup_table_program(mode));
+        let mut prog_acc_data = [0u8; 36];
+        prog_acc_data[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let pd_hash = Sha256::hash_slices(&[b"programdata", &ADDRESS_LOOKUP_TABLE_PROGRAM_ID]);
+        prog_acc_data[4..36].copy_from_slice(&pd_hash);
+        self.accounts.insert(
+            ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+            RuntimeAccount {
+                lamports: self.rent.minimum_balance(36).max(1),
+                data: prog_acc_data.to_vec(),
+                owner: BPF_LOADER_UPGRADEABLE_ID,
+                executable: true,
+                rent_epoch: 0,
+            },
+        );
+    }
+
     /// Replace the Rent sysvar.
     pub fn set_rent(&mut self, rent: RentData) {
         self.rent = rent;
@@ -531,9 +598,50 @@ impl SvmEngine {
         ]);
     }
 
+    /// Sets the clock's slot. Forward, `SlotHashes` also gets a hash for each slot passed, as on
+    /// `litesvm`: during slot `s` it holds `s - 1` down to `s - 512`.
     pub fn warp_to_slot(&mut self, slot: u64) {
+        let old = self.clock.slot;
         self.clock.slot = slot;
         self.sync_sysvar_accounts();
+        if slot > old {
+            self.advance_slot_hashes(old, slot);
+        }
+    }
+
+    /// Replace the `SlotHashes` sysvar. `data` is the data of its account.
+    pub fn set_slot_hashes(&mut self, data: Vec<u8>) {
+        self.slot_hashes = Some(data.as_slice().into());
+        self.accounts.insert(
+            SYSVAR_SLOT_HASHES_ID,
+            RuntimeAccount {
+                lamports: 1,
+                data,
+                owner: SYSVAR_OWNER_ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+    }
+
+    fn advance_slot_hashes(&mut self, old: u64, new: u64) {
+        let Some(data) = &self.slot_hashes else {
+            return;
+        };
+        let count = data.get(..8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()) as usize);
+        let held = data.get(8..).unwrap_or_default().chunks_exact(40).take(count);
+        let entry = |e: &[u8]| {
+            let slot = u64::from_le_bytes(e[..8].try_into().unwrap());
+            (slot, <[u8; 32]>::try_from(&e[8..]).unwrap())
+        };
+        let mut hash = held.clone().next().map_or(self.blockhash, |e| entry(e).1);
+        let mut entries: BTreeMap<u64, [u8; 32]> = held.map(entry).collect();
+        for slot in new.saturating_sub(SLOT_HASHES_MAX as u64).max(old)..new {
+            hash = Sha256::hash_slices(&[&hash]);
+            entries.insert(slot, hash);
+        }
+        let entries: Vec<_> = entries.into_iter().rev().take(SLOT_HASHES_MAX).collect();
+        self.set_slot_hashes(slot_hashes_data(&entries));
     }
 
     fn compile_program(&mut self, program_id: [u8; 32], elf_bytes: &[u8]) -> Result<(), ExecError> {
@@ -548,6 +656,8 @@ impl SvmEngine {
             self.custom_spl_token_2022 = true;
         } else if program_id == ATA_PROGRAM_ID {
             self.custom_ata = true;
+        } else if program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+            self.custom_lookup_table = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
         Ok(())
@@ -614,6 +724,8 @@ impl SvmEngine {
             self.custom_spl_token_2022 = true;
         } else if program_id == ATA_PROGRAM_ID {
             self.custom_ata = true;
+        } else if program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+            self.custom_lookup_table = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
         self.accounts.insert(
@@ -696,8 +808,6 @@ impl SvmEngine {
             }
             let pre_cost = if *program_id == SYSTEM_PROGRAM_ID || *program_id == COMPUTE_BUDGET_PROGRAM_ID {
                 150u64
-            } else if *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-                750u64
             } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
                 2_370u64
             } else if *program_id == ED25519_PROGRAM_ID {
@@ -922,6 +1032,7 @@ impl SvmEngine {
 
         let clock = self.clock;
         let rent = self.rent;
+        let slot_hashes = self.slot_hashes.clone();
 
         let mut cpi_exec_err: Option<ExecError> = None;
         let mut cpi_closure = |callee_pid: &[u8; 32],
@@ -1007,6 +1118,7 @@ impl SvmEngine {
             stack_height,
             clock,
             rent,
+            slot_hashes,
             logs,
             return_data,
             caller_accounts: accounts,
@@ -1304,6 +1416,9 @@ pub mod compat {
 
         /// Agave keeps no account with zero lamports, whatever data or owner it still has.
         fn store_account(&mut self, key: [u8; 32], account: RuntimeAccount) {
+            if key == SYSVAR_SLOT_HASHES_ID {
+                self.engine.slot_hashes = (account.lamports != 0).then(|| account.data.as_slice().into());
+            }
             if account.lamports == 0 {
                 self.engine.accounts.remove(&key);
             } else {
