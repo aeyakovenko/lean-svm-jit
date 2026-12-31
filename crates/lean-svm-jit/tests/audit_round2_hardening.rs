@@ -903,6 +903,7 @@ fn test_audit_r2_agave_conformance_poseidon_and_curve_output_order() {
         stack_height: 1,
         clock: ClockData::default(),
         rent: RentData::default(),
+        slot_hashes: None,
         logs: &mut logs,
         return_data: &mut ret_data,
         caller_accounts: &mut accounts,

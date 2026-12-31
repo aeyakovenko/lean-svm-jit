@@ -49,8 +49,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lean_svm_jit::builtins::{
-    execute_builtin_with_full_context, is_builtin_program, ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-    BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID,
+    execute_builtin_with_full_context, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID,
     SPL_TOKEN_2022_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSVAR_CLOCK_ID,
     SYSVAR_RENT_ID,
 };
@@ -1239,8 +1238,6 @@ impl ReplayEngine {
                 || *program_id == COMPUTE_BUDGET_PROGRAM_ID
             {
                 150u64
-            } else if *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-                750u64
             } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
                 2_370u64
             } else if *program_id == ED25519_PROGRAM_ID {
@@ -1645,6 +1642,7 @@ impl ReplayEngine {
             stack_height,
             clock,
             rent,
+            slot_hashes: None,
             logs,
             return_data,
             caller_accounts: accounts,
@@ -2071,8 +2069,6 @@ impl SealevelWorker {
                 || *program_id == COMPUTE_BUDGET_PROGRAM_ID
             {
                 150u64
-            } else if *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-                750u64
             } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
                 2_370u64
             } else {
@@ -2423,6 +2419,7 @@ impl SealevelWorker {
             stack_height,
             clock: shared.clock,
             rent: shared.rent,
+            slot_hashes: None,
             logs,
             return_data,
             caller_accounts: accounts,

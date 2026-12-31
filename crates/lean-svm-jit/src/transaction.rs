@@ -133,7 +133,7 @@ fn look_up(
     if table.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
         return Err(ExecError::InvalidAddressLookupTableOwner);
     }
-    let addresses = active_lookup_addresses(&table.data, engine.clock.slot)?;
+    let addresses = active_lookup_addresses(&table.data, engine.clock.slot, engine.slot_hashes())?;
     let pick = |indexes: &[u8]| {
         indexes
             .iter()
@@ -321,8 +321,7 @@ pub(crate) fn compute_budget(tx: &VersionedTransaction) -> Result<Budget, ExecEr
 
 /// Programs Agave budgets as builtins when a transaction names no limit.
 fn is_costed_builtin(program: &[u8; 32]) -> bool {
-    *program != crate::builtins::ADDRESS_LOOKUP_TABLE_PROGRAM_ID
-        && (crate::builtins::is_builtin_program(program) || *program == SECP256K1_PROGRAM_ID)
+    crate::builtins::is_builtin_program(program) || *program == SECP256K1_PROGRAM_ID
 }
 
 /// Base fee per transaction and precompile signature, plus the priority fee rounded up.

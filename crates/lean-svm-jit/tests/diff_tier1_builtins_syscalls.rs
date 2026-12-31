@@ -1,11 +1,11 @@
 //! Differential parity & unit verification for Tier 1 native builtins/precompiles
-//! (`Ed25519SigVerify`, `AddressLookupTable`, `BPFLoaderUpgradeable`) against real Agave
+//! (`Ed25519SigVerify`, `BPFLoaderUpgradeable`) against real Agave
 //! `litesvm 0.18.2`, plus end-to-end `syscall_trampoline` tests for the 5 zero-dep syscalls
 //! (`sol_sha512`, `sol_curve_multiscalar_mul`, `sol_poseidon`,
 //! `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`).
 
 use lean_svm_jit::builtins::{
-    ADDRESS_LOOKUP_TABLE_PROGRAM_ID, BPF_LOADER_UPGRADEABLE_ID, ED25519_PROGRAM_ID,
+    BPF_LOADER_UPGRADEABLE_ID, ED25519_PROGRAM_ID,
     SYSTEM_PROGRAM_ID,
 };
 use lean_svm_jit::crypto::Sha256;
@@ -211,82 +211,6 @@ fn test_diff_bpf_loader_upgradeable_buffer_write_close_vs_agave() {
 }
 
 #[test]
-fn test_address_lookup_table_create_extend_freeze_end_to_end() {
-    let payer = Keypair::new();
-    let mut ln = lean_svm_jit::LiteSVM::new();
-    ln.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
-    ln.warp_to_slot(100);
-
-    // Derive exact ALT PDA: seeds = [authority, recent_slot.to_le_bytes()]
-    let recent_slot: u64 = 100;
-    let auth_bytes = payer.pubkey().to_bytes();
-    let mut bump = 255u8;
-    let alt_pda = loop {
-        let h = Sha256::hash_slices(&[
-            &auth_bytes,
-            &recent_slot.to_le_bytes(),
-            &[bump],
-            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
-            b"ProgramDerivedAddress",
-        ]);
-        if !lean_svm_jit::crypto::is_on_ed25519_curve(&h) {
-            break h;
-        }
-        bump -= 1;
-    };
-    let alt_addr = Address::new_from_array(alt_pda);
-
-    let mut create_data = Vec::new();
-    create_data.extend_from_slice(&0u32.to_le_bytes());
-    create_data.extend_from_slice(&recent_slot.to_le_bytes());
-    create_data.push(bump);
-    let ix_create = Instruction {
-        program_id: Address::new_from_array(ADDRESS_LOOKUP_TABLE_PROGRAM_ID),
-        accounts: vec![
-            AccountMeta::new(alt_addr, false),
-            AccountMeta::new_readonly(payer.pubkey(), true),
-            AccountMeta::new(payer.pubkey(), true),
-            AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
-        ],
-        data: create_data,
-    };
-    let mut ext_data = Vec::new();
-    ext_data.extend_from_slice(&2u32.to_le_bytes());
-    ext_data.extend_from_slice(&1u64.to_le_bytes());
-    ext_data.extend_from_slice(&[0x77u8; 32]);
-    let ix_ext = Instruction {
-        program_id: Address::new_from_array(ADDRESS_LOOKUP_TABLE_PROGRAM_ID),
-        accounts: vec![
-            AccountMeta::new(alt_addr, false),
-            AccountMeta::new_readonly(payer.pubkey(), true),
-            AccountMeta::new(payer.pubkey(), true),
-            AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
-        ],
-        data: ext_data,
-    };
-    let ix_freeze = Instruction {
-        program_id: Address::new_from_array(ADDRESS_LOOKUP_TABLE_PROGRAM_ID),
-        accounts: vec![
-            AccountMeta::new(alt_addr, false),
-            AccountMeta::new_readonly(payer.pubkey(), true),
-        ],
-        data: 1u32.to_le_bytes().to_vec(),
-    };
-
-    let tx = Transaction::new(
-        &[&payer],
-        Message::new(&[ix_create, ix_ext, ix_freeze], Some(&payer.pubkey())),
-        ln.latest_blockhash(),
-    );
-    let meta = ln.send_transaction(tx).expect("ALT lifecycle ok");
-    assert_eq!(meta.compute_units_consumed, 750 * 3);
-    let acc = ln.get_account(&alt_addr).unwrap();
-    assert_eq!(acc.data.len(), 56 + 32);
-    assert_eq!(acc.data[22], 0); // authority cleared (frozen!)
-    assert_eq!(&acc.data[56..88], &[0x77u8; 32]);
-}
-
-#[test]
 fn test_new_zero_dep_syscalls_via_trampoline() {
     let mut stack = vec![0u8; 8192];
     let mut heap = vec![0u8; 32768];
@@ -313,6 +237,7 @@ fn test_new_zero_dep_syscalls_via_trampoline() {
         stack_height: 1,
         clock: ClockData::default(),
         rent: RentData::default(),
+        slot_hashes: None,
         logs: &mut logs,
         return_data: &mut ret_data,
         caller_accounts: &mut accounts,

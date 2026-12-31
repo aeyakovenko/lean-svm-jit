@@ -862,6 +862,7 @@ impl SbpfMainnetEngine {
             stack_height,
             clock,
             rent,
+            slot_hashes: None,
             logs,
             return_data,
             caller_accounts: accounts,

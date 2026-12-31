@@ -580,6 +580,7 @@ fn bench_replay_batch_n_txs_vs_agave() {
                     stack_height: 1,
                     clock: ClockData::default(),
                     rent: RentData::default(),
+                    slot_hashes: None,
                     logs: &mut logs,
                     return_data: &mut ret_data,
                     caller_accounts: &mut tok_accs,

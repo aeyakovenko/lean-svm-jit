@@ -122,3 +122,7 @@ required-features = ["litesvm-compat"]
 [[test]]
 name = "lookup_tables"
 required-features = ["litesvm-compat"]
+
+[[test]]
+name = "lookup_table_program"
+required-features = ["litesvm-compat"]
