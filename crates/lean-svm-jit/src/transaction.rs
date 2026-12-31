@@ -133,7 +133,7 @@ fn look_up(
     if table.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
         return Err(ExecError::InvalidAddressLookupTableOwner);
     }
-    let addresses = active_lookup_addresses(&table.data, engine.clock.slot)?;
+    let addresses = active_lookup_addresses(&table.data, engine.clock.slot, engine.slot_hashes())?;
     let pick = |indexes: &[u8]| {
         indexes
             .iter()

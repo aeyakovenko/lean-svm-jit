@@ -978,13 +978,28 @@ fn parse_alt_meta(data: &[u8]) -> Result<AltMeta, u64> {
     })
 }
 
-/// The addresses of a lookup table that a transaction may use at `slot`. A deactivated table works
-/// for as long as its slot is among the last 512, which on mainnet is the length of `SlotHashes`.
+/// Whether `slot` has an entry in the data of the `SlotHashes` sysvar.
 #[cfg(feature = "litesvm-compat")]
-pub(crate) fn active_lookup_addresses(data: &[u8], slot: u64) -> Result<&[[u8; 32]], ExecError> {
+fn is_in_slot_hashes(slot_hashes: &[u8], slot: u64) -> bool {
+    let Some((count, entries)) = slot_hashes.split_first_chunk::<8>() else {
+        return false;
+    };
+    let (entries, _) = entries.as_chunks::<40>();
+    entries.iter().take(u64::from_le_bytes(*count) as usize).any(|entry| entry[..8] == slot.to_le_bytes())
+}
+
+/// The addresses of a lookup table that a transaction may use at `slot`. A deactivated table works
+/// in the slot of the deactivation and for as long as that slot is in `SlotHashes`
+/// (Agave's `LookupTableMeta::status`).
+#[cfg(feature = "litesvm-compat")]
+pub(crate) fn active_lookup_addresses<'a>(
+    data: &'a [u8],
+    slot: u64,
+    slot_hashes: &[u8],
+) -> Result<&'a [[u8; 32]], ExecError> {
     let meta = parse_alt_meta(data).map_err(|_| ExecError::InvalidAddressLookupTableData)?;
-    let since = slot.checked_sub(meta.deactivation_slot);
-    if meta.deactivation_slot != u64::MAX && !since.is_some_and(|slots| slots <= 512) {
+    let deactivated = meta.deactivation_slot;
+    if deactivated != u64::MAX && deactivated != slot && !is_in_slot_hashes(slot_hashes, deactivated) {
         return Err(ExecError::AddressLookupTableNotFound);
     }
     let (addresses, _) = data[LOOKUP_TABLE_META_SIZE..].as_chunks::<32>();

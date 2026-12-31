@@ -51,11 +51,19 @@ fn skipping() -> Vec<u8> {
     slot_hashes((0..512).map(|i| SLOT - 2 - 2 * i))
 }
 
-struct Pair(Agave, Jit);
+struct Pair(Agave, Jit, Units);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Units {
+    Same,
+    /// A store into a read-only account: mainnet, as `litesvm` 0.18.5 does, stops there and takes all units, and so
+    /// does this engine. 0.18.2 finds it only at the end of the instruction.
+    Differ,
+}
 
 impl Pair {
     fn new() -> Self {
-        let mut pair = Pair(Agave::new().with_feature_set(Agave::mainnet_feature_set()), Jit::new());
+        let mut pair = Pair(Agave::new().with_feature_set(Agave::mainnet_feature_set()), Jit::new(), Units::Same);
         let rent = RentData { lamports_per_byte_year: 5080, ..Default::default() }; // litesvm's default
         pair.1.engine.set_rent(rent);
         pair.0.warp_to_slot(SLOT);
@@ -98,7 +106,10 @@ impl Pair {
         let jit = self.1.send_transaction(sign(self.1.latest_blockhash()));
         let agave = shown(agave.map(|m| m.compute_units_consumed).map_err(|e| (format!("{:?}", e.err), e.meta.compute_units_consumed)));
         let jit = shown(jit.map(|m| m.compute_units_consumed).map_err(|e| (format!("{:?}", e.err), e.meta.compute_units_consumed)));
-        assert_eq!(agave, jit, "{what}");
+        assert_eq!(agave.0, jit.0, "{what}");
+        if self.2 == Units::Same {
+            assert_eq!(agave.1, jit.1, "{what}: compute units");
+        }
         for k in keys.iter().chain([&payer().pubkey(), &authority().pubkey()]) {
             let seen = |a: Option<Account>| a.map(|a| (a.lamports, a.owner, a.data));
             assert_eq!(seen(self.0.get_account(k)), seen(self.1.get_account(k)), "{what}: {k}");
@@ -293,6 +304,72 @@ fn a_v0_transaction_uses_a_table_made_by_the_program() {
     let (later, _) = pair.compare("a slot later", VersionedMessage::V0(transfer), &[&signer], &[to]);
     assert_eq!(later, "Ok");
     assert_eq!(pair.1.get_account(&to).unwrap().lamports, FUNDS + 1_000_000);
+}
+
+/// A transfer of 1,000,000 from the payer to the first address of `table`.
+fn through(table: Address) -> VersionedMessage {
+    VersionedMessage::V0(V0 {
+        header: MessageHeader { num_required_signatures: 1, num_readonly_signed_accounts: 0, num_readonly_unsigned_accounts: 1 },
+        account_keys: vec![payer().pubkey(), SYSTEM],
+        recent_blockhash: Hash::default(),
+        instructions: vec![CompiledInstruction {
+            program_id_index: 1,
+            accounts: vec![0, 2],
+            data: [&2u32.to_le_bytes()[..], &1_000_000u64.to_le_bytes()].concat(),
+        }],
+        address_table_lookups: vec![MessageAddressTableLookup { account_key: table, writable_indexes: vec![0], readonly_indexes: vec![] }],
+    })
+}
+
+#[test]
+fn a_v0_transaction_loads_from_a_deactivated_table_while_its_slot_is_in_slot_hashes() {
+    let (table, to) = (key(50), key(70));
+    let cases = [
+        (SLOT, true),           // this slot
+        (SLOT - 2, true),       // listed
+        (SLOT - 3, false),      // skipped, though less than 512 slots ago
+        (OLDEST, true),         // the last entry, though more than 512 slots ago
+        (OLDEST - 2, false),    // has just left
+        (SLOT + 1, false),
+    ];
+    for (deactivated, loads) in cases {
+        let mut pair = Pair::new();
+        pair.set(to, SYSTEM, vec![], FUNDS);
+        pair.set(table, TABLES, held(deactivated, 5, &[to]), FUNDS);
+        let (result, _) = pair.compare("v0", through(table), &[&payer()], &[to]);
+        assert_eq!(result, if loads { "Ok" } else { "AddressLookupTableNotFound" }, "{deactivated}");
+    }
+}
+
+#[test]
+fn a_table_instruction_that_fails_says_why() {
+    let table = key(50);
+    let new = [key(60)];
+    let live = held(u64::MAX, 5, &new);
+    let mut frozen = live.clone();
+    frozen[21] = 0;
+    let mut others = live.clone();
+    others[22] ^= 1;
+    let freeze = instruction(1, &[], by_authority(table));
+    let mut read_only = freeze.clone();
+    read_only.accounts[0] = AccountMeta::new_readonly(table, false);
+    let cases = [
+        ("another authority", others.clone(), extend(table, &new, true), "IncorrectAuthority"),
+        ("another authority closes", others, close(table, key(51)), "IncorrectAuthority"),
+        ("frozen", frozen, freeze.clone(), "Immutable"),
+        ("read-only", live.clone(), read_only, "ReadonlyDataModified"),
+        ("all zero", vec![0; 88], freeze, "UninitializedAccount"),
+        ("no one to top up", live, extend(table, &new, false), "NotEnoughAccountKeys"),
+    ];
+    for (what, data, ix, error) in cases {
+        let mut pair = Pair::new();
+        let minimum = 5080 * (128 + data.len() as u64);
+        pair.set(table, TABLES, data, minimum);
+        if what == "read-only" {
+            pair.2 = Units::Differ;
+        }
+        assert_eq!(pair.send(what, ix, &[table]).0, error, "{what}");
+    }
 }
 
 #[test]

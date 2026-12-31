@@ -624,6 +624,12 @@ impl SvmEngine {
         );
     }
 
+    /// The data of the `SlotHashes` sysvar, empty if there is none.
+    #[cfg(feature = "litesvm-compat")]
+    pub(crate) fn slot_hashes(&self) -> &[u8] {
+        self.slot_hashes.as_deref().unwrap_or_default()
+    }
+
     fn advance_slot_hashes(&mut self, old: u64, new: u64) {
         let Some(data) = &self.slot_hashes else {
             return;
