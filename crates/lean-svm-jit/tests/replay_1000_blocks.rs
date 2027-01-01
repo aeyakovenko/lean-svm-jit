@@ -1650,6 +1650,7 @@ impl ReplayEngine {
             cpi_cb: &mut cpi_closure,
             custom_error: None,
             heap_pos: 0,
+            alloc_free_cost: 0,
         };
         ctx.user_data = &mut syscall_state as *mut SyscallState<'_> as *mut std::ffi::c_void;
         if let Some(t) = t_ctx {
@@ -2427,6 +2428,7 @@ impl SealevelWorker {
             cpi_cb: &mut cpi_closure,
             custom_error: None,
             heap_pos: 0,
+            alloc_free_cost: 0,
         };
         ctx.user_data = &mut syscall_state as *mut SyscallState<'_> as *mut std::ffi::c_void;
 

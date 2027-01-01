@@ -911,6 +911,7 @@ fn test_audit_r2_agave_conformance_poseidon_and_curve_output_order() {
         cpi_cb: &mut dummy_cpi,
         custom_error: None,
         heap_pos: 0,
+        alloc_free_cost: 0,
     };
 
     let make_ctx = |heap: &mut [u8], ro: &[u8], state: &mut SyscallState<'_>| -> JitContext {

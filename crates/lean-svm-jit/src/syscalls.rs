@@ -131,7 +131,12 @@ pub struct SyscallState<'a> {
     pub cpi_cb: CpiCallback<'a>,
     pub custom_error: Option<u64>,
     pub heap_pos: usize,
+    /// What each `sol_alloc_free_` costs: nothing, or `SYSCALL_BASE_COST` under SIMD-0706.
+    pub alloc_free_cost: u64,
 }
+
+/// Agave's `syscall_base_cost`.
+pub const SYSCALL_BASE_COST: u64 = 100;
 
 // Precomputed Solana Murmur3-32 syscall hashes
 pub struct SyscallHashes {
@@ -257,6 +262,14 @@ impl SyscallHashes {
             || hash == self.sol_alloc_free
             || hash == self.sol_invoke_signed_c
             || hash == self.sol_invoke_signed_rust
+    }
+
+    /// Whether SIMD-0706 lets a new sBPF v3 program call it. The two BLS12-381 calls are active on mainnet,
+    /// so they are no reason to refuse a program, though this engine cannot run them.
+    pub const fn is_deployable(&self, hash: u32) -> bool {
+        const DECOMPRESS: u32 = murmur3_32(b"sol_curve_decompress");
+        const PAIRING_MAP: u32 = murmur3_32(b"sol_curve_pairing_map");
+        hash != self.sol_alloc_free && (self.is_supported(hash) || hash == DECOMPRESS || hash == PAIRING_MAP)
     }
 }
 
@@ -1403,7 +1416,10 @@ unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32
     }
 
     if hash == h.sol_alloc_free {
-        // Legacy sBPF v0 bump allocator in heap Region 2 (zero extra CU in Agave!)
+        // Legacy sBPF v0 bump allocator in heap Region 2 (free in Agave until SIMD-0706)
+        if !consume_cu(ctx, state.alloc_free_cost) {
+            return 1;
+        }
         let size = r1 as usize;
         let free_addr = r2;
         if free_addr != 0 {

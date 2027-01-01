@@ -22,7 +22,7 @@ use crate::memory::{
 };
 use crate::sbpf::{parse_elf, verify_loaded_elf, verify_program, VerifyError, Version};
 use crate::syscalls::{
-    base58_encode, base64_encode, syscall_trampoline, ClockData, RentData, SyscallState,
+    base58_encode, base64_encode, syscall_trampoline, ClockData, RentData, SyscallState, SYSCALL_BASE_COST,
     SYSCALL_ERR_COPY_OVERLAPPING, SYSCALL_ERR_MISSING_ACCOUNT, SYSCALL_ERR_UNBALANCED, SYSCALL_ERR_PRIVILEGE,
 };
 
@@ -396,6 +396,10 @@ pub struct SvmEngine {
     pub check_sigverify: bool,
     /// SIMD-0392 (`relax_post_exec_min_balance_check`), active by default on mainnet / Agave 4.x.
     pub relax_post_exec_min_balance_check: bool,
+    /// SIMD-0706, in review and not active on any cluster, so off by default. With it, an sBPF v3 program that
+    /// calls `sol_alloc_free_` or a system call Solana does not have is not deployed and is no upgrade, and each
+    /// `sol_alloc_free_` of any program costs 100 CU.
+    pub reject_invalid_syscalls: bool,
     /// Programs that this transaction deployed, upgraded, extended or closed.
     changed_programs: Vec<[u8; 32]>,
     custom_spl_token: bool,
@@ -433,6 +437,7 @@ impl SvmEngine {
             heap_size: DEFAULT_HEAP_SIZE,
             check_sigverify: false,
             relax_post_exec_min_balance_check: true,
+            reject_invalid_syscalls: false,
             changed_programs: Vec::new(),
             custom_spl_token: false,
             custom_spl_token_2022: false,
@@ -869,6 +874,7 @@ impl SvmEngine {
                 self.clock.slot,
                 &self.rent,
                 &[],
+                self.reject_invalid_syscalls,
             )?;
             if let Some(pre) = pre_snap {
                 // Merge net lamport deltas and data/owner updates across duplicate positions so
@@ -1069,6 +1075,7 @@ impl SvmEngine {
         let slot_hashes = self.slot_hashes.clone();
 
         let mut cpi_exec_err: Option<ExecError> = None;
+        let alloc_free_cost = if self.reject_invalid_syscalls { SYSCALL_BASE_COST } else { 0 };
         let mut cpi_closure = |callee_pid: &[u8; 32],
                                callee_data: &[u8],
                                cpi_metas: &[([u8; 32], bool, bool)],
@@ -1160,6 +1167,7 @@ impl SvmEngine {
             cpi_cb: &mut cpi_closure,
             custom_error: None,
             heap_pos: 0,
+            alloc_free_cost,
         };
         ctx.user_data = &mut syscall_state as *mut SyscallState<'_> as *mut std::ffi::c_void;
 

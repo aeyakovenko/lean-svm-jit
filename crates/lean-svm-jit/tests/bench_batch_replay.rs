@@ -588,6 +588,7 @@ fn bench_replay_batch_n_txs_vs_agave() {
                     cpi_cb: &mut dummy_cpi,
                     custom_error: None,
                     heap_pos: 0,
+                    alloc_free_cost: 0,
                 };
                 let ec = unsafe {
                     tok_batch
