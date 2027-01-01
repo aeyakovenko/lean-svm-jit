@@ -37,6 +37,10 @@ ed25519-dalek = { version = "2", features = ["digest", "hazmat"] }
 agave-reserved-account-keys = { version = "4.3", features = ["agave-unstable-api"] }
 
 [[test]]
+name = "invalid_syscalls"
+required-features = ["litesvm-compat"]
+
+[[test]]
 name = "diff_fuzz_litesvm"
 required-features = ["litesvm-compat"]
 
