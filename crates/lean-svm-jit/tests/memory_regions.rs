@@ -111,7 +111,7 @@ fn name_of(err: String) -> String {
     }
     let end = name.find(|c: char| !c.is_alphanumeric()).unwrap_or(name.len());
     match &name[..end] {
-        "AccessViolation" | "CallDepthExceeded" => "ProgramFailedToComplete".to_string(),
+        "AccessViolation" | "CallDepthExceeded" | "OutOfCompute" => "ProgramFailedToComplete".to_string(),
         other => other.to_string(),
     }
 }
@@ -388,4 +388,143 @@ fn stack_frames_follow_each_other() {
         let counts = compare_as(elf, &programs);
         assert!(counts["ok"] > 40 && counts.len() > 1);
     }
+}
+
+/// Whatever a program did with its stack, the next one finds zeros, also where it has no frame yet.
+#[test]
+fn the_next_program_finds_an_empty_stack() {
+    const STACK: u64 = 2 << 32;
+    const SIZE: u64 = 256 * 1024;
+    // Reads all of it, and fails if a word is not 0.
+    let read_all = [
+        &lddw(1, STACK)[..],
+        &lddw(2, STACK + SIZE),
+        &[(0xb7, 0, 0, 0), (0x79, 0x13, 0, 0), (0x4f, 0x30, 0, 0), (0x07, 1, 0, 8), (0x5d, 0x21, -4, 0), (0x95, 0, 0, 0)],
+    ]
+    .concat();
+    let fail = [(0xb7, 0, 0, 1), (0x95, 0, 0, 0)];
+    let fault = [&lddw(1, 0)[..], &[(0x7a, 1, 0, 1)], &EXIT].concat();
+    let for_ever = [(0x05, 0, -1, 0)];
+    let ends = [&EXIT[..], &fail, &fault, &for_ever];
+    let mut writers = Vec::new();
+    for at in (0..=SIZE).step_by(16 * 1024).flat_map(|edge| [edge.wrapping_sub(8), edge, edge + 4088]) {
+        for end in ends {
+            writers.push([&lddw(1, STACK.wrapping_add(at))[..], &[(0x7a, 1, 0, -1)], end].concat());
+        }
+    }
+    for (from, len) in [(0, 1), (0, SIZE), (16_383, 2), (40_000, 30_000), (SIZE - 1, 1), (SIZE - 1, 2), (SIZE, 1), (9, SIZE)] {
+        let memset = [&lddw(1, STACK + from)[..], &[(0xb7, 2, 0, 255)], &lddw(3, len), &[syscall(b"sol_memset_")]].concat();
+        writers.push([&memset[..], &EXIT].concat());
+        writers.push([&memset[..], &fail].concat());
+    }
+    for calls in [0, 1, 2, 3, 4, 5, 15, 16, 62, 63, 64] {
+        for end in ends {
+            // Each frame is written at both ends, by accesses at a fixed place. The deepest one ends the program.
+            let frame = [(0x7a, 10, -8, -1), (0x72, 10, -4096, -1), (0x15, 1, 3, 0), (0x07, 1, 0, -1)];
+            let direct = [(0x85, 0x10, 0, -5), (0x95, 0, 0, 0)];
+            writers.push([&[(0xb7, 1, 0, calls)], &frame[..], &direct, &[(0x05, 0, 0, 0)], end].concat());
+        }
+    }
+    let programs: Vec<Vec<Op>> = writers.into_iter().flat_map(|w| [w, read_all.clone()]).collect();
+    for elf in [elf, elf_v0] {
+        let programs: Vec<_> = if elf(&EXIT) == elf_v0(&EXIT) {
+            // v0 names its syscalls in a table that these files do not have
+            programs.chunks(2).filter(|c| !c[0].iter().any(|op| op.0 == 0x85 && op.1 == 0)).flatten().cloned().collect()
+        } else {
+            programs.clone()
+        };
+        let expected = run_all!(agave(), &programs, elf);
+        assert!(expected.iter().skip(1).step_by(2).all(|((result, _), _)| result == "ok"));
+        compare_as(elf, &programs);
+    }
+}
+
+/// Long rows of accesses that go back and forth between accounts, and make some of them longer.
+#[test]
+fn accesses_change_between_accounts() {
+    let lens = ACCOUNTS.map(|a| a.0);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = |n: u64| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 33) % n
+    };
+    let mut programs = Vec::new();
+    for _ in 0..600 {
+        let few = [random(6) as usize, random(6) as usize, random(6) as usize];
+        let mut ops = Vec::new();
+        for _ in 0..12 {
+            let n = few[random(3) as usize];
+            let (len, writable, owner) = ACCOUNTS[n];
+            let store = writable && owner == MINE && random(2) == 0 || random(60) == 0;
+            // Mostly inside; a store also behind the end, and sometimes where nothing is
+            let off = match random(40) {
+                0 => borders(len)[random(borders(len).len() as u64) as usize],
+                1..=8 if store => random(ROOM - 8) as i64,
+                _ if len >= 8 => random(len - 7) as i64,
+                _ => -8,
+            };
+            ops.extend(lddw(1, data_at(&lens, n).wrapping_add(off as u64)));
+            ops.push(if store { (0x7a, 1, 0, random(1000) as i32) } else { (0x79, 0x12, 0, 0) });
+            if !store {
+                ops.extend([(0x0f, 0x26, 0, 0)]);
+            }
+        }
+        // What was read is shown in the last account.
+        ops.extend(lddw(1, data_at(&lens, 5)));
+        programs.push([&[(0xb7, 6, 0, 0)], &ops[..], &[(0x7b, 0x61, 0, 0)], &EXIT].concat());
+    }
+    let counts = compare(&programs);
+    assert!(counts["ok"] > 100 && counts.len() > 2, "{counts:?}");
+}
+
+/// A region known from before a call is as long after it as the called program left it.
+#[test]
+fn a_call_makes_an_account_shorter() {
+    let (payer, callee, short, other) = (Keypair::new_from_array([3; 32]), OTHERS, key(0), key(1));
+    let lens = [32, 32, 14];
+    let account = |owner| Account { lamports: FUNDS, data: vec![5; 32], owner, ..Default::default() };
+    // Sets the length of its first account to 16.
+    let shrink = [&lddw(1, INPUT + 8 + 80)[..], &[(0x7a, 1, 0, 16)], &EXIT].concat();
+    let metas = vec![AccountMeta::new(short, false), AccountMeta::new(other, false), AccountMeta::new_readonly(callee, false)];
+    macro_rules! run {
+        ($svm:expr, $ops:expr) => {{
+            let mut svm = $svm;
+            svm.airdrop(&payer.pubkey(), 10 * FUNDS).unwrap();
+            svm.set_account(short, account(OTHERS)).unwrap();
+            svm.set_account(other, account(MINE)).unwrap();
+            svm.add_program(MINE, &elf($ops)).unwrap();
+            svm.add_program(OTHERS, &elf(&shrink)).unwrap();
+            send!(svm, MINE, vec![&payer], metas.clone(), vec![])
+        }};
+    }
+    let info = |n: usize| {
+        let at = data_at(&lens, n);
+        [at - 80, at - 16, 32, at, at - 48, u64::MAX, 0x0100]
+    };
+    let read = |n: usize, off: u64| [&lddw(1, data_at(&lens, n) + off)[..], &[(0x79, 0x12, 0, 0)]].concat();
+    let mut results = Vec::new();
+    for before in [vec![], vec![0], vec![0, 1], vec![0, 1, 0], vec![1, 0], vec![1, 0, 1]] {
+        for after in [vec![(0, 8)], vec![(0, 9)], vec![(0, 24)], vec![(1, 24), (0, 24)], vec![(1, 24), (0, 8), (1, 0)]] {
+            let mut ops: Vec<Op> = before.iter().flat_map(|&n| read(n, 24)).collect();
+            let words = [(0, info(0).to_vec()), (56, info(1).to_vec()), (200, vec![data_at(&lens, 0) - 80, 1]),
+                (400, vec![data_at(&lens, 2) - 80, HEAP + 200, 1, HEAP + 300, 0])];
+            for (at, values) in words {
+                for (i, v) in values.into_iter().enumerate() {
+                    ops.extend([&lddw(3, HEAP + at + 8 * i as u64)[..], &lddw(4, v), &[(0x7b, 0x43, 0, 0)]].concat());
+                }
+            }
+            ops.extend([&lddw(1, HEAP + 400)[..], &lddw(2, HEAP), &[(0xb7, 3, 0, 2), (0xb7, 4, 0, 0), (0xb7, 5, 0, 0)]].concat());
+            ops.push(syscall(b"sol_invoke_signed_c"));
+            ops.extend(after.iter().flat_map(|&(n, off)| read(n, off)));
+            ops.extend(EXIT);
+            let expected = run!(agave(), &ops);
+            for mode in [JitMode::OnTheFly, JitMode::Eager] {
+                assert_eq!(run!(Jit::new().with_jit_mode(mode), &ops), expected, "{mode:?}: {before:?}, {after:?}");
+            }
+            results.push(expected.0);
+        }
+    }
+    println!("{results:?}");
+    let count = |name: &str| results.iter().filter(|r| r.contains(name)).count();
+    assert_eq!((count("ok"), count("AccountDataTooSmall")), (12, 18), "{results:?}");
 }
