@@ -1579,6 +1579,33 @@ unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32
             return 1;
         }
 
+        // Agave `prepare_next_cpi_instruction`, before `translate_accounts` looks at an info or
+        // charges for one: every account of the instruction is an account of the caller with enough
+        // privilege, and so is the callee program.
+        let mut refusal = None;
+        for &(pk, req_signer, req_writable) in &cpi_metas {
+            let mut held = state.caller_accounts.iter().filter(|a| a.key == pk).peekable();
+            if held.peek().is_none() {
+                refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
+                break;
+            }
+            let (signer, writable) = held.fold((false, false), |(s, w), a| {
+                (s || a.is_signer, w || a.is_writable)
+            });
+            if (req_writable && !writable) || (req_signer && !signer && !pda_signers.contains(&pk)) {
+                refusal = Some(SYSCALL_ERR_PRIVILEGE);
+                break;
+            }
+        }
+        if refusal.is_none() && !state.caller_accounts.iter().any(|a| a.key == callee_pid) {
+            refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
+        }
+        if refusal.is_some() {
+            state.custom_error = refusal;
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+
         // Exact Agave 4.x CPI `account_infos` translation cost: `(account_infos_len * 80) / 250`
         let account_infos_len = r3;
         if account_infos_len > 255 {
@@ -1640,46 +1667,20 @@ unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32
             }
         }
 
-        // Agave `prepare_next_instruction`, then `translate_accounts`, in that order: every account
-        // of the instruction is an account of the caller with enough privilege, so is the callee
-        // program, and each non-executable account has an info. Those are synced around the call.
-        let mut refusal = None;
-        for &(pk, req_signer, req_writable) in &cpi_metas {
-            let mut held = state.caller_accounts.iter().filter(|a| a.key == pk).peekable();
-            if held.peek().is_none() {
-                refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
-                break;
-            }
-            let (signer, writable) = held.fold((false, false), |(s, w), a| {
-                (s || a.is_signer, w || a.is_writable)
-            });
-            if (req_writable && !writable) || (req_signer && !signer && !pda_signers.contains(&pk)) {
-                refusal = Some(SYSCALL_ERR_PRIVILEGE);
-                break;
-            }
-        }
-        if refusal.is_none() && !state.caller_accounts.iter().any(|a| a.key == callee_pid) {
-            refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
-        }
+        // Each non-executable account has an info. Those are synced around the call.
         let mut synced: Vec<[u8; 32]> = Vec::with_capacity(cpi_metas.len());
-        if refusal.is_none() {
-            for &(pk, _, _) in &cpi_metas {
-                if state.caller_accounts.iter().any(|a| a.key == pk && a.account.executable)
-                    || synced.contains(&pk)
-                {
-                    continue;
-                }
-                if !info_keys.contains(&pk) {
-                    refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
-                    break;
-                }
-                synced.push(pk);
+        for &(pk, _, _) in &cpi_metas {
+            if state.caller_accounts.iter().any(|a| a.key == pk && a.account.executable)
+                || synced.contains(&pk)
+            {
+                continue;
             }
-        }
-        if refusal.is_some() {
-            state.custom_error = refusal;
-            ctx.exit_code = ExitCode::SyscallAbort as u32;
-            return 1;
+            if !info_keys.contains(&pk) {
+                state.custom_error = Some(SYSCALL_ERR_MISSING_ACCOUNT);
+                ctx.exit_code = ExitCode::SyscallAbort as u32;
+                return 1;
+            }
+            synced.push(pk);
         }
         caller_info_lens.retain(|(pk, _)| synced.contains(pk));
 
