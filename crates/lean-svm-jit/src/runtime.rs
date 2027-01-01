@@ -18,7 +18,7 @@ use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
 use crate::memory::{
     deserialize_parameters, serialize_parameters_into, AccountFault, InputMap, InvokeAccount,
     RuntimeAccount, MAX_CALL_DEPTH, MM_HEAP_START, MM_INPUT_START, MM_STACK_START,
-    STACK_FRAME_SIZE,
+    STACK_FRAME_SIZE, STACK_STEP,
 };
 use crate::sbpf::{parse_elf, verify_loaded_elf, verify_program, VerifyError, Version};
 use crate::syscalls::{
@@ -1014,10 +1014,8 @@ impl SvmEngine {
         // Allocate stack & heap regions
         let stack_bytes = MAX_CALL_DEPTH * STACK_FRAME_SIZE;
         let mut stack_buf = match self.stack_pool.pop() {
-            Some(mut buf) if buf.len() == stack_bytes => {
-                buf.fill(0);
-                buf
-            }
+            // It went back into the pool all zero.
+            Some(buf) if buf.len() == stack_bytes => buf,
             _ => vec![0u8; stack_bytes],
         };
         let mut heap_buf = match self.heap_pool.pop() {
@@ -1042,13 +1040,21 @@ impl SvmEngine {
 
         let first_input_region =
             InputMap::split(program_id, &mut ser, accounts, &jit_prog.verified.insns);
+        let whole_stack = JitRegion {
+            vaddr: MM_STACK_START,
+            len: stack_buf.len() as u64,
+            host_ptr: stack_buf.as_mut_ptr() as u64,
+            writable: 1,
+        };
+        // A stack that is used from its end is used as a whole.
+        let used = if jit_prog.verified.version.manual_stack_frame_bump() {
+            whole_stack.len
+        } else {
+            STACK_STEP
+        };
+        let map = ser.regions.as_mut().expect("the input is split");
         ctx.regions = [
-            JitRegion {
-                vaddr: MM_STACK_START,
-                len: stack_buf.len() as u64,
-                host_ptr: stack_buf.as_mut_ptr() as u64,
-                writable: 1,
-            },
+            map.watch_stack(whole_stack, used),
             first_input_region,
             JitRegion {
                 vaddr: MM_HEAP_START,
@@ -1176,6 +1182,9 @@ impl SvmEngine {
 
         let custom_err = syscall_state.custom_error;
         drop(syscall_state);
+        let map = ser.regions.as_ref().expect("the input is split");
+        stack_buf[..map.stack_used(&ctx)].fill(0);
+        debug_assert!(stack_buf.chunks(4096).all(|c| c == [0; 4096]), "a part of the stack is not clear");
         self.stack_pool.push(stack_buf);
         self.heap_pool.push(heap_buf);
 

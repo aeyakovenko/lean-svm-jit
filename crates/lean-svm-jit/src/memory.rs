@@ -565,12 +565,17 @@ pub enum AccountFault {
     InvalidRealloc,
 }
 
+/// The stack is handed out in pieces of this size.
+pub(crate) const STACK_STEP: u64 = 16 * 1024;
+
 /// The regions of a program's input (SIMD-0460, `virtual_address_space_adjustments`).
 ///
 /// The data of every account is a region that is as long as the data, and is writable only if the
 /// program may change it. An access has to be inside one region. A store behind the data of a
 /// changeable account, but inside its 10 KiB of room to grow, makes the region longer, also when a
 /// syscall does it.
+///
+/// It also keeps how much of the stack is in use, see [`Self::watch_stack`].
 #[derive(Debug, Clone)]
 pub struct InputMap {
     regions: Vec<InputRegion>,
@@ -579,6 +584,9 @@ pub struct InputMap {
     fault: Option<Fault>,
     /// Whether a syscall ended the program.
     syscall_refused: bool,
+    /// The whole stack, and how much of it checked accesses may have used.
+    stack: JitRegion,
+    stack_open: u64,
 }
 
 fn may_change_data(program_id: &[u8; 32], meta: &SerializedAccountMeta, owner: &[u8; 32]) -> bool {
@@ -620,10 +628,44 @@ impl InputMap {
         }
         plain(&mut regions, end, ser.used_len as u64);
         let host = ser.buffer.as_mut_ptr();
-        let map = Self { regions, host, insns, fault: None, syscall_refused: false };
+        let map = Self {
+            regions,
+            host,
+            insns,
+            fault: None,
+            syscall_refused: false,
+            stack: JitRegion::default(),
+            stack_open: 0,
+        };
         let first = map.window(0);
         ser.regions = Some(map);
         first
+    }
+
+    /// Hands out `stack` as the program uses it, `used` bytes at first. Returns the region for these.
+    pub(crate) fn watch_stack(&mut self, stack: JitRegion, used: u64) -> JitRegion {
+        self.stack = stack;
+        self.stack_open = used;
+        JitRegion { len: used, ..stack }
+    }
+
+    /// How much of the stack is not zero at most, from its start, when a program has run in `ctx`.
+    ///
+    /// An access goes through [`Self::stack_at`], or is at a fixed place in the frame of its function
+    /// and not checked. Each call has left a frame pointer in `ctx.frames`.
+    pub(crate) fn stack_used(&self, ctx: &JitContext) -> usize {
+        let calls = ctx.frames.iter().rposition(|f| f.saved_r10 != 0).map_or(0, |i| i + 1);
+        ((calls + 1) * STACK_FRAME_SIZE).max(self.stack_open as usize).min(self.stack.len as usize)
+    }
+
+    /// The host address of a stack access.
+    fn stack_at(&mut self, addr: u64, len: u64) -> Option<u64> {
+        let off = addr.checked_sub(self.stack.vaddr)?;
+        let end = off.checked_add(len).filter(|end| *end <= self.stack.len)?;
+        if end > self.stack_open {
+            self.stack_open = end.next_multiple_of(STACK_STEP).min(self.stack.len);
+        }
+        Some(self.stack.host_ptr + off)
     }
 
     fn find(&self, addr: u64) -> Option<usize> {
@@ -669,11 +711,18 @@ impl InputMap {
         }
     }
 
-    /// Answer generated code whose access is not inside `ctx.regions[1]`: make the region of the
-    /// access current, or refuse. Merged accesses are checked one by one, since each of them may be
-    /// in a region of its own; the regions are next to each other in host memory as well.
+    /// Answer generated code whose access is not inside `ctx.regions[0]` or `ctx.regions[1]`: make
+    /// the stack longer, or the region of the access current, or refuse. Merged accesses are checked
+    /// one by one, since each of them may be in a region of its own; the regions are next to each other
+    /// in host memory as well.
     pub(crate) fn serve_miss(&mut self, ctx: &mut JitContext, store: bool) -> bool {
         let (addr, span, tag) = (ctx.miss_addr, ctx.miss_span as u32, (ctx.miss_span >> 32) as u32);
+        if addr >> 32 == MM_STACK_START >> 32 {
+            let Some(host) = self.stack_at(addr, span as u64) else { return false };
+            ctx.regions[0].len = self.stack_open;
+            ctx.miss_host = host;
+            return true;
+        }
         let current = if tag == 0 {
             self.access(addr, span as u64, store)
         } else {
@@ -757,6 +806,14 @@ fn translate_guest(ctx: &JitContext, vaddr: u64, len: usize, write: bool) -> Opt
     if let Some(map) = map.as_mut().filter(|_| vaddr >> 32 == MM_INPUT_START >> 32) {
         // `regions[1]` may now be shorter than its region, but never longer.
         return map.access(vaddr, len, write).map(|_| map.host_at(vaddr));
+    }
+    if let Some(map) = map.as_mut().filter(|m| m.stack.len != 0 && vaddr >> 32 == MM_STACK_START >> 32) {
+        // Nor is `regions[0]` longer than what is used.
+        let host = map.stack_at(vaddr, len);
+        if host.is_none() {
+            map.fault = Some(Fault { addr: vaddr, len, store: write });
+        }
+        return host;
     }
     let regions = if write { &ctx.regions[..3] } else { &ctx.regions[..] };
     let hit = regions.iter().enumerate().find(|(i, r)| {
