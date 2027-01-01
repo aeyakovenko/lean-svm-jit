@@ -523,7 +523,7 @@ private theorem emitPushCallFrame_size (ver : Version) (s : EmitState) (retPc : 
     (emitPushCallFrame ver s retPc).items.size ≤ s.items.size + 24 := by
   unfold emitPushCallFrame
   dsimp only
-  by_cases hBump : (if ver.manualStackFrameBump then (0 : Int32) else if ver.stackFrameGaps then 8192 else 4096) != 0 <;>
+  by_cases hBump : (if ver.manualStackFrameBump then (0 : Int32) else 4096) != 0 <;>
     simp [hBump, emitAll_size_eq, emit_size_eq, emitJcc_size_eq]
 
 private theorem emitLoadGuestRegs_size (s : EmitState) :

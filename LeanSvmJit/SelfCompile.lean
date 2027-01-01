@@ -1305,15 +1305,8 @@ private def emitCompileBlock : PicM Unit := do
   call "cb_emit_mov_imm64"
   ins (.testRR64 .rax .rax); jcc .ne "cb_oom"
   emitConstInsns [.store64 .rdi .rax 40]
-  -- Bump r10 ([r12 + 80]) by 4096 (V1..V3) or 8192 (V0)
-  ins (.load64 .rax .rbp 0x08)
-  ins (.testRR64 .rax .rax)
-  jcc .e "cb_call_v0_bump"
+  -- Bump r10 ([r12 + 80]) by a frame
   emitConstInsns [.load64 .rax .r12 80, .addImm64 .rax 4096, .store64 .r12 .rax 80]
-  jmp "cb_call_set_target"
-  lbl "cb_call_v0_bump"
-  emitConstInsns [.load64 .rax .r12 80, .addImm64 .rax 8192, .store64 .r12 .rax 80]
-  lbl "cb_call_set_target"
   -- target_pc = cur_pc + 1 + imm_sext
   ins (.load64 .rdi .rbp 0x10)
   ins (.addImm64 .rdi 1)

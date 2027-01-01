@@ -973,12 +973,7 @@ impl SvmEngine {
         let mut ser = serialize_parameters_into(pooled_in, program_id, accounts, ix_data);
 
         // Allocate stack & heap regions
-        let frame_mult = if jit_prog.verified.version.stack_frame_gaps() {
-            2
-        } else {
-            1
-        };
-        let stack_bytes = MAX_CALL_DEPTH * STACK_FRAME_SIZE * frame_mult;
+        let stack_bytes = MAX_CALL_DEPTH * STACK_FRAME_SIZE;
         let mut stack_buf = match self.stack_pool.pop() {
             Some(mut buf) if buf.len() == stack_bytes => {
                 buf.fill(0);
