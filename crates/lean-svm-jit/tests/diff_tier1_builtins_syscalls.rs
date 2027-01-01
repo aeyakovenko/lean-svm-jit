@@ -1,6 +1,6 @@
 //! Differential parity & unit verification for Tier 1 native builtins/precompiles
 //! (`Ed25519SigVerify`, `BPFLoaderUpgradeable`) against real Agave
-//! `litesvm 0.18.2`, plus end-to-end `syscall_trampoline` tests for the 5 zero-dep syscalls
+//! `litesvm 0.18.5`, plus end-to-end `syscall_trampoline` tests for the 5 zero-dep syscalls
 //! (`sol_sha512`, `sol_curve_multiscalar_mul`, `sol_poseidon`,
 //! `sol_alt_bn128_group_op`, `sol_alt_bn128_compression`).
 

@@ -89,7 +89,7 @@ fn same(what: &str, accounts: &[Given], data: &[u8]) -> Result<String, String> {
     agave.warp_to_slot(SLOT);
     jit.warp_to_slot(SLOT);
     jit.engine.set_rent(lean_svm_jit::syscalls::RentData {
-        lamports_per_byte_year: 5080, // litesvm's default
+        lamports_per_byte_year: agave.minimum_balance_for_rent_exemption(0) / 128, // litesvm's
         ..Default::default()
     });
     let fees = Account { lamports: 1_000_000_000, data: vec![], owner: SYSTEM, executable: false, rent_epoch: u64::MAX };

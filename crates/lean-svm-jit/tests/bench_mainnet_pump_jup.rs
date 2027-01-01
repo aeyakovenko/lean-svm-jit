@@ -7,7 +7,7 @@
 //!
 //! Replays the exact downloaded mainnet state (accounts, restored preBalances & preTokenBalances,
 //! Clock slot/unix_timestamp, and real mainnet ELFs) on BOTH:
-//!   1. Real Agave SVM (`litesvm 0.18.2` / `solana-sbpf`)
+//!   1. Real Agave SVM (`litesvm 0.18.5` / `solana-sbpf`)
 //!   2. `lean-svm-jit` (`JitMode::OnTheFly` Lazy AND `JitMode::Eager`)
 //! asserting **0 CU delta**, identical outcome, and **bit-for-bit identical post-state accounts**,
 //! then benchmarking cold-compile + warm-cached execution on real hardware!
@@ -187,7 +187,7 @@ fn setup_lean(fix: &MainnetFixture, mode: JitMode) -> lean_svm_jit::LiteSVM {
         .with_sigverify(false)
         .with_blockhash_check(false);
     svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
-        lamports_per_byte_year: 5080, // litesvm's default
+        lamports_per_byte_year: litesvm::LiteSVM::new().minimum_balance_for_rent_exemption(0) / 128, // litesvm's
         ..Default::default()
     });
     let mut clk: Clock = svm.get_sysvar();

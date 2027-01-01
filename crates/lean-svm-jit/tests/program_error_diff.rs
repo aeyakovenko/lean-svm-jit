@@ -2,7 +2,7 @@
 //!
 //! Deploys a minimal sBPF v3 program that reads a little-endian `u64` from `ix_data[0..8]` and
 //! returns it in `r0` (both directly AND via CPI `sol_invoke_signed_c`), verifying exact 1:1
-//! error parity against real `litesvm 0.18.2` across BOTH `JitMode::OnTheFly` and `JitMode::Eager`:
+//! error parity against real `litesvm 0.18.5` across BOTH `JitMode::OnTheFly` and `JitMode::Eager`:
 //! - `r0 == 0` (Ok)
 //! - Custom error codes (`1, 2, 42, 0xdead_beef, u32::MAX`)
 //! - `CUSTOM_ZERO` (`1 << 32`) -> `Custom(0)`
@@ -289,7 +289,7 @@ fn run_direct_and_cpi_matrix(mode: JitMode) {
     }
 
     println!(
-        "[PROGRAM ERROR DIFF ({mode:?})] {} direct + {} CPI return codes (builtin 1..=28, custom, stray-low-bit, unknown-high) 100% EXACT MATCH vs litesvm 0.18.2!",
+        "[PROGRAM ERROR DIFF ({mode:?})] {} direct + {} CPI return codes (builtin 1..=28, custom, stray-low-bit, unknown-high) 100% EXACT MATCH vs litesvm 0.18.5!",
         codes.len(),
         codes.len()
     );

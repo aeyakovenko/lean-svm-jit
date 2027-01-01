@@ -1,4 +1,4 @@
-//! Replay-Stage N-Tx Batch Lazy JIT Benchmark & Safety Suite vs Agave (`litesvm 0.18.2` / `solana-sbpf 0.26.0`).
+//! Replay-Stage N-Tx Batch Lazy JIT Benchmark & Safety Suite vs Agave (`litesvm 0.18.5` / `solana-sbpf 0.26.0`).
 //!
 //! Benchmarks & verifies ALL 6 optimizing lazy JIT techniques:
 //! 1. Static `r10` Stack Bounds-Check Elimination (BCE) + live `rcx` reuse
@@ -297,7 +297,7 @@ fn bench_replay_batch_n_txs_vs_agave() {
         data: vec![],
     };
 
-    // 1a. Reference Agave Eager Cached (`litesvm 0.18.2`)
+    // 1a. Reference Agave Eager Cached (`litesvm 0.18.5`)
     let mut ref_svm = RefLiteSVM::new();
     ref_svm.airdrop(&payer_pk, 10_000_000_000).unwrap();
     ref_svm.add_program(prog_id, &defi_elf).unwrap();

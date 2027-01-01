@@ -1,6 +1,6 @@
 //! Clean-room differential test suite for Issue #6 proving `lean-svm-jit`'s default `LiteSVM` /
 //! `SvmEngine` (which automatically deploys the real mainnet `spl_token_2022.so` sBPF ELF at
-//! `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`) matches `litesvm 0.18.2` bit-for-bit across:
+//! `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`) matches `litesvm 0.18.5` bit-for-bit across:
 //! 1. All 5 confirmed Token-2022 parity exploit reproducers in BOTH `Eager` and `OnTheFly` modes:
 //!    - `MintTo` into another mint's account (`Custom(3)` MintMismatch)
 //!    - `TransferChecked` naming wrong mint (`Custom(3)` MintMismatch)
@@ -9,7 +9,7 @@
 //!    - Delegate full-allowance transfer clearing delegate tag (`data[72..108]` zeroed)
 //! 2. 1,000+ randomized Token-2022 differential fuzz instructions (in BOTH `OnTheFly` and `Eager`)
 //!    asserting exact Ok/Err outcome, exact error code parity, 0 CU delta on Ok, and bit-exact
-//!    account lamports/data/owner parity vs `litesvm 0.18.2`.
+//!    account lamports/data/owner parity vs `litesvm 0.18.5`.
 
 use lean_svm_jit::builtins::{SPL_TOKEN_2022_PROGRAM_ID, SYSVAR_RENT_ID};
 use lean_svm_jit::{ExecError, JitMode, LiteSVM as JitLiteSVM};
@@ -596,7 +596,7 @@ fn run_issue_6_reproducers(mode: JitMode) {
     );
 
     println!(
-        "[TOKEN-2022 ISSUE #6 REPRODUCERS ({mode:?})] ALL 5 exploit cases 100% matched litesvm 0.18.2 (0 CU delta, bit-exact state)!"
+        "[TOKEN-2022 ISSUE #6 REPRODUCERS ({mode:?})] ALL 5 exploit cases 100% matched litesvm 0.18.5 (0 CU delta, bit-exact state)!"
     );
 }
 
@@ -788,7 +788,7 @@ fn run_token_2022_fuzz(mode: JitMode, num_cases: usize, seed: u64) {
     }
 
     println!(
-        "[TOKEN-2022 DIFF FUZZ ({mode:?})] {num_cases} randomized cases: ok={ok_count}, err={err_count} — 100% outcome + 0 CU delta + bit-exact account parity vs litesvm 0.18.2!"
+        "[TOKEN-2022 DIFF FUZZ ({mode:?})] {num_cases} randomized cases: ok={ok_count}, err={err_count} — 100% outcome + 0 CU delta + bit-exact account parity vs litesvm 0.18.5!"
     );
     assert!(ok_count >= 50, "fuzz must exercise substantial Ok paths (got {ok_count})");
     assert!(err_count >= 50, "fuzz must exercise substantial Err paths (got {err_count})");

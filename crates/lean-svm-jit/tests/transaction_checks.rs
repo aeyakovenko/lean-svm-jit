@@ -301,18 +301,10 @@ fn priority_fees_are_charged_and_a_missing_program_costs_the_fee() {
         pair.set(data, SYSTEM, vec![0; 8], FUNDS);
         let bad = Instruction::new_with_bytes(program, &[], vec![]);
         let instructions = [call(&[]), bad];
-        // `litesvm` 0.18.2 takes no fee here, so only this engine runs it.
-        let message = Message::new_with_blockhash(
-            &instructions,
-            Some(&payer().pubkey()),
-            &pair.jit.latest_blockhash(),
-        );
-        let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(message), &[&payer()]).unwrap();
-        let send = |jit: &mut Jit| format!("{:?}", jit.send_transaction(tx.clone()).unwrap_err().err);
-        assert_eq!(send(&mut pair.jit), error);
+        assert_eq!(pair.send(&instructions), both(error));
         assert!(pair.jit.get_account(&payer().pubkey()).unwrap().lamports < FUNDS);
         // The fee was paid, so the same message cannot be sent again.
-        assert_eq!(send(&mut pair.jit), "AlreadyProcessed");
+        assert_eq!(pair.send(&instructions), both("AlreadyProcessed"));
     }
 }
 

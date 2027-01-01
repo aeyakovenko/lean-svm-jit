@@ -3,7 +3,7 @@
 //! Loads `/tmp/mainnet_1000block_sample/` (1,000 real mainnet transactions across slots
 //! `476752112..476753111`, 120 real ELFs: 95 sBPF v0 + 25 sBPF v3, 5,259 accounts) and replays
 //! ALL 1,000 transactions side-by-side through:
-//!   1. Real Agave SVM (`litesvm 0.18.2` / `solana-sbpf`)
+//!   1. Real Agave SVM (`litesvm 0.18.5` / `solana-sbpf`)
 //!   2. `lean-svm-jit` `SbpfCompiledProgram` **Lazy (CoW Direct-Mapping)**
 //!   3. `lean-svm-jit` `SbpfCompiledProgram` **Eager (CoW Direct-Mapping)**
 //!

@@ -1,6 +1,6 @@
 //! Clean-room differential test suite for PR #4: Agave rent-state transition enforcement
 //! (including SIMD-0392 `relax_post_exec_min_balance_check`), verifying exact parity against
-//! real `litesvm 0.18.2` in BOTH `JitMode::OnTheFly` and `JitMode::Eager`:
+//! real `litesvm 0.18.5` in BOTH `JitMode::OnTheFly` and `JitMode::Eager`:
 //! 1. New account funded below minimum -> `InsufficientFundsForRent { account_index }`
 //! 2. New account funded 1 lamport under minimum -> `InsufficientFundsForRent { account_index }`
 //! 3. New account funded at exact minimum -> Ok
@@ -287,7 +287,7 @@ fn run_rent_state_suite(mode: JitMode) {
     let mut ref_svm = RefLiteSVM::new();
     let mut jit_svm = JitLiteSVM::new().with_jit_mode(mode);
     jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
-        lamports_per_byte_year: 5080, // litesvm's default
+        lamports_per_byte_year: ref_svm.minimum_balance_for_rent_exemption(0) / 128, // litesvm's
         ..Default::default()
     });
 
@@ -637,7 +637,7 @@ fn run_rent_state_suite(mode: JitMode) {
     );
 
     println!(
-        "[RENT STATE DIFF ({mode:?})] ALL 10 Agave + SIMD-0392 rent-transition scenarios 100% EXACT MATCH vs litesvm 0.18.2!"
+        "[RENT STATE DIFF ({mode:?})] ALL 10 Agave + SIMD-0392 rent-transition scenarios 100% EXACT MATCH vs litesvm 0.18.5!"
     );
 }
 

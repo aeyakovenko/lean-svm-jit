@@ -76,8 +76,7 @@ pub struct RentData {
 
 impl Default for RentData {
     fn default() -> Self {
-        // Mainnet's Rent sysvar since the last SIMD-0437 step (read 2026-12-26). `litesvm` 0.18.2
-        // still defaults to 5080; set the sysvar to compare with it.
+        // Mainnet's Rent sysvar since the last SIMD-0437 step (read 2026-12-26).
         Self {
             lamports_per_byte_year: 2575,
             exemption_threshold: 1.0,

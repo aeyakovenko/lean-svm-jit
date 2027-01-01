@@ -1,4 +1,4 @@
-//! Comprehensive Exact-CU & Top-1,000-Program Parity Test Suite vs real `litesvm = "0.18.2"` (Agave 4.x).
+//! Comprehensive Exact-CU & Top-1,000-Program Parity Test Suite vs real `litesvm = "0.18.5"` (Agave 4.x).
 //!
 //! 1. Full state-mutating real mainnet transactions on production `.so` ELFs:
 //!    - `spl_token-3.5.0.so` (`InitializeMint`, `InitializeAccount`, `MintTo`, `Transfer`, `Burn`)
@@ -266,7 +266,7 @@ fn run_real_token_lifecycle(
 
         let mut jit_svm = JitLiteSVM::new().with_jit_mode(mode);
         jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
-            lamports_per_byte_year: 5080, // litesvm's default
+            lamports_per_byte_year: ref_svm.minimum_balance_for_rent_exemption(0) / 128, // litesvm's
             ..Default::default()
         });
         jit_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
@@ -427,7 +427,7 @@ fn run_real_token_lifecycle(
 #[test]
 fn test_real_mainnet_spl_token_pinocchio_token2022_ata_memo_exact_cu() {
     let elf_dir = find_litesvm_elf_dir().expect("litesvm-0.18.x elf dir not found in cargo registry");
-    println!("Running real state-mutating mainnet ELF transactions vs Agave litesvm 0.18.2:");
+    println!("Running real state-mutating mainnet ELF transactions vs Agave litesvm 0.18.5:");
 
     // 1. Real mainnet `spl_token-3.5.0.so`
     let spl_token_elf = std::fs::read(elf_dir.join("spl_token-3.5.0.so")).unwrap();
@@ -452,7 +452,7 @@ fn test_real_mainnet_spl_token_pinocchio_token2022_ata_memo_exact_cu() {
     ref_svm.add_program(memo_pid, &memo_elf).unwrap();
     let mut jit_svm = JitLiteSVM::new().with_jit_mode(JitMode::OnTheFly);
     jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
-        lamports_per_byte_year: 5080, // litesvm's default
+        lamports_per_byte_year: ref_svm.minimum_balance_for_rent_exemption(0) / 128, // litesvm's
         ..Default::default()
     });
     jit_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
@@ -494,7 +494,7 @@ fn test_real_mainnet_spl_token_pinocchio_token2022_ata_memo_exact_cu() {
 
     let mut jit_svm = JitLiteSVM::new().with_jit_mode(JitMode::OnTheFly);
     jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
-        lamports_per_byte_year: 5080, // litesvm's default
+        lamports_per_byte_year: ref_svm.minimum_balance_for_rent_exemption(0) / 128, // litesvm's
         ..Default::default()
     });
     jit_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
@@ -597,7 +597,7 @@ fn test_all_bundled_and_mainnet_elfs_exact_cu() {
 
         let mut jit_svm = JitLiteSVM::new().with_jit_mode(JitMode::OnTheFly);
         jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
-            lamports_per_byte_year: 5080, // litesvm's default
+            lamports_per_byte_year: ref_svm.minimum_balance_for_rent_exemption(0) / 128, // litesvm's
             ..Default::default()
         });
         jit_svm.airdrop(&payer_pk, 10_000_000_000).unwrap();
@@ -676,7 +676,7 @@ fn test_all_syscalls_exact_cu_matrix() {
 
         let mut jit_svm = JitLiteSVM::new().with_jit_mode(JitMode::OnTheFly);
         jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
-            lamports_per_byte_year: 5080, // litesvm's default
+            lamports_per_byte_year: ref_svm.minimum_balance_for_rent_exemption(0) / 128, // litesvm's
             ..Default::default()
         });
         jit_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
@@ -868,7 +868,7 @@ fn test_1000_diverse_programs_exact_cu_and_state_parity() {
 
     // Generate & differentially verify 1,000 diverse programs across sBPF v0 & v3!
     // Every program is executed on:
-    //   (1) Real Agave `litesvm = "0.18.2"` (`solana-sbpf 0.26.0`)
+    //   (1) Real Agave `litesvm = "0.18.5"` (`solana-sbpf 0.26.0`)
     //   (2) `lean-svm-jit` (`JitMode::Eager`)
     //   (3) `lean-svm-jit` (`JitMode::OnTheFly`)
     // Asserts EXACT CU count (`jit_cu == agave_cu`), identical ok/err, and bit-for-bit identical post-state!
@@ -1054,7 +1054,7 @@ fn test_1000_diverse_programs_exact_cu_and_state_parity() {
         for mode in [JitMode::Eager, JitMode::OnTheFly] {
             let mut jit_svm = JitLiteSVM::new().with_jit_mode(mode);
             jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
-                lamports_per_byte_year: 5080, // litesvm's default
+                lamports_per_byte_year: ref_svm.minimum_balance_for_rent_exemption(0) / 128, // litesvm's
                 ..Default::default()
             });
             jit_svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
