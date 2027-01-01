@@ -1,4 +1,5 @@
-//! Which programs a program can call while others wait for it, on real `litesvm` and on this engine.
+//! Which programs a program can call while others wait for it, and how many instructions a transaction can run, on real
+//! `litesvm` and on this engine.
 
 use lean_svm_jit::crypto::murmur3_32;
 use lean_svm_jit::{JitMode, LiteSVM as Jit};
@@ -13,6 +14,15 @@ use solana_transaction::versioned::VersionedTransaction;
 /// Programs `A`, `B` and `C` have the same code.
 fn program(name: u8) -> Address {
     Address::new_from_array([name; 32])
+}
+
+fn agave() -> Agave {
+    Agave::new().with_feature_set(Agave::mainnet_feature_set())
+}
+
+fn ed25519() -> Instruction {
+    let id = Address::new_from_array(lean_svm_jit::builtins::ED25519_PROGRAM_ID);
+    Instruction { program_id: id, accounts: vec![], data: vec![0, 0] }
 }
 
 /// The instruction data is a route of program ids, and then the ids of the three programs. The program calls the
@@ -66,8 +76,8 @@ fn relay() -> Vec<u8> {
     [elf, text].concat()
 }
 
-/// Runs a transaction with one instruction for each route: whether it succeeds, fails because of reentrancy, or
-/// fails otherwise, and the compute units.
+/// Runs a transaction with one instruction for each route, where `E` is one of the ed25519 program that checks no
+/// signature: whether it succeeds or why it fails, and the compute units.
 macro_rules! run {
     ($svm:expr, $routes:expr) => {{
         let mut svm = $svm;
@@ -78,21 +88,24 @@ macro_rules! run {
         }
         let ixs: Vec<Instruction> = $routes
             .split(' ')
-            .map(|route| Instruction {
+            .map(|route| if route == "E" { ed25519() } else { Instruction {
                 program_id: program(route.as_bytes()[0]),
                 accounts: b"ABC".iter().map(|&p| AccountMeta::new_readonly(program(p), false)).collect(),
                 data: [&route.as_bytes()[1..], b"ABC"].concat().iter().flat_map(|&p| [p; 32]).collect(),
-            })
+            }})
             .collect();
         let hash: Hash = svm.latest_blockhash();
         let message = Message::new_with_blockhash(&ixs, Some(&payer.pubkey()), &hash);
         let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(message), &[&payer]).unwrap();
         match svm.send_transaction(tx) {
             Ok(meta) => ("ok", meta.compute_units_consumed),
-            Err(failed) if format!("{:?}", failed.err).contains("ReentrancyNotAllowed") => {
-                ("reentrancy", failed.meta.compute_units_consumed)
+            Err(failed) => {
+                let err = format!("{:?}", failed.err);
+                let names = [("ReentrancyNotAllowed", "reentrancy"), ("MaxInstructionTraceLengthExceeded", "too many"),
+                    ("SanitizeFailure", "not run")];
+                let name = names.iter().find(|(part, _)| err.contains(part)).map_or("error", |&(_, name)| name);
+                (name, failed.meta.compute_units_consumed)
             }
-            Err(failed) => ("error", failed.meta.compute_units_consumed),
         }
     }};
 }
@@ -112,11 +125,66 @@ fn a_program_that_waits_for_its_call_cannot_be_called() {
         ("reentrancy", "ABC AB BCB"),
         ("error", "AAAAAA"),
     ] {
-        let agave = run!(Agave::new().with_feature_set(Agave::mainnet_feature_set()), routes);
+        let agave = run!(agave(), routes);
         assert_eq!(agave.0, expected, "{routes} on Agave");
         for mode in [JitMode::OnTheFly, JitMode::Eager] {
             assert_eq!(run!(Jit::new().with_jit_mode(mode), routes), agave, "{routes} ({mode:?})");
         }
+    }
+}
+
+#[test]
+fn a_transaction_runs_64_instructions() {
+    for (expected, last) in [
+        // After 60 instructions.
+        ("ok", "AAAA"),
+        ("ok", "AAA E"),
+        ("ok", "A A A A"),
+        ("ok", "E E E E"),
+        ("too many", "AAAAA"),
+        ("too many", "AAAA A"),
+        ("too many", "AAAA E"),
+        ("too many", "E E E E E"),
+        ("too many", "E E E E A"),
+        ("too many", "E AAAA"),
+        // The 65th is also too deep, or calls a program that waits.
+        ("too many", "AAAAAA"),
+        ("reentrancy", "AAABA"),
+        ("reentrancy", "A A ABA"),
+    ] {
+        let routes = ["AAAAA "; 12].concat() + last;
+        let jit = [JitMode::OnTheFly, JitMode::Eager].map(|mode| run!(Jit::new().with_jit_mode(mode), &routes));
+        assert_eq!(jit.map(|(result, _)| result), [expected; 2], "{last}");
+        // This build of litesvm does not have the ed25519 program.
+        if !last.contains('E') {
+            assert_eq!([run!(agave(), &routes); 2], jit, "{last} on Agave");
+        }
+    }
+    // A validator refuses a transaction with more than 64 of its own before it runs, which litesvm does not do.
+    for (expected, count) in [("ok", 64), ("not run", 65)] {
+        assert_eq!(run!(Jit::new(), &vec!["A"; count].join(" ")).0, expected, "{count}");
+    }
+}
+
+/// The count is that of one transaction, also after one that failed.
+#[test]
+fn the_next_transaction_counts_again() {
+    let mut jit = Jit::new();
+    let payer = Keypair::new_from_array([3; 32]);
+    jit.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+    for name in *b"ABC" {
+        jit.add_program(program(name), &relay()).unwrap();
+    }
+    let chain = Instruction {
+        program_id: program(b'A'),
+        accounts: b"ABC".iter().map(|&p| AccountMeta::new_readonly(program(p), false)).collect(),
+        data: b"AAAAABC".iter().flat_map(|&p| [p; 32]).collect(),
+    };
+    for (calls, works) in [(12, true), (12, true), (13, false), (12, true)] {
+        jit.expire_blockhash();
+        let message = Message::new_with_blockhash(&vec![chain.clone(); calls], Some(&payer.pubkey()), &jit.latest_blockhash());
+        let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(message), &[&payer]).unwrap();
+        assert_eq!(jit.send_transaction(tx).is_ok(), works, "{calls}");
     }
 }
 
