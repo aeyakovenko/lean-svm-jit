@@ -829,9 +829,6 @@ impl G1Jac {
     const INF: Self = Self { x: BnFp::ONE, y: BnFp::ONE, z: BnFp::ZERO };
 
     fn from_affine(x: BnFp, y: BnFp) -> Option<Self> {
-        if x.is_zero() && y.is_zero() {
-            return Some(Self::INF);
-        }
         let b = BnFp::from_u64(3);
         if y.sq() != x.sq().mul(x).add(b) {
             return None;
@@ -922,20 +919,15 @@ struct G2Jac {
 impl G2Jac {
     const INF: Self = Self { x: BnFp2::ONE, y: BnFp2::ONE, z: BnFp2::ZERO };
 
-    fn from_affine_checked(x: BnFp2, y: BnFp2) -> Option<Self> {
-        if x.is_zero() && y.is_zero() {
-            return Some(Self::INF);
-        }
-        let b = g2_twist_b();
-        if y.sq() != x.sq().mul(x).add(b) {
+    fn from_affine(x: BnFp2, y: BnFp2) -> Option<Self> {
+        if y.sq() != x.sq().mul(x).add(g2_twist_b()) {
             return None;
         }
-        let p = Self { x, y, z: BnFp2::ONE };
-        // Subgroup check: `[r]P == O` (exact EIP-197 requirement!)
-        if !p.mul_scalar(BN254_R).z.is_zero() {
-            return None;
-        }
-        Some(p)
+        Some(Self { x, y, z: BnFp2::ONE })
+    }
+
+    fn in_subgroup(self) -> bool {
+        self.mul_scalar(BN254_R).z.is_zero()
     }
 
     fn to_affine(self) -> (BnFp2, BnFp2) {
@@ -1015,13 +1007,49 @@ fn write_fp(f: BnFp, out: &mut [u8], be: bool) {
     out.copy_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
 }
 
-fn read_g1(bytes: &[u8], be: bool) -> Option<G1Jac> {
-    if bytes.len() != 64 {
-        return None;
+const FLAG_Y_NEG: u8 = 0x80;
+const FLAG_INF: u8 = 0x40;
+
+/// The flags in the top bits of an encoding, as arkworks has them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointFlag {
+    None,
+    /// The larger one of the two y. Ignored where the encoding has a y.
+    YNeg,
+    /// The coordinates are ignored, but have to be numbers below the modulus.
+    Infinity,
+}
+
+/// Takes the flags off the top byte of an encoding. Both together are refused.
+fn take_flag(top: &mut u8) -> Option<PointFlag> {
+    let flag = match *top & (FLAG_Y_NEG | FLAG_INF) {
+        0 => PointFlag::None,
+        FLAG_Y_NEG => PointFlag::YNeg,
+        FLAG_INF => PointFlag::Infinity,
+        _ => return None,
+    };
+    *top &= !(FLAG_Y_NEG | FLAG_INF);
+    Some(flag)
+}
+
+/// The coordinates of an uncompressed point, which can be off the curve. `Some(None)` is infinity.
+#[allow(clippy::option_option)]
+fn read_g1_coordinates(bytes: &[u8], be: bool) -> Option<Option<(BnFp, BnFp)>> {
+    let mut raw: [u8; 64] = bytes.try_into().ok()?;
+    if raw == [0u8; 64] {
+        return Some(None);
     }
-    let x = read_fp(&bytes[0..32], be)?;
-    let y = read_fp(&bytes[32..64], be)?;
-    G1Jac::from_affine(x, y)
+    let flag = take_flag(&mut raw[if be { 32 } else { 63 }])?;
+    let x = read_fp(&raw[0..32], be)?;
+    let y = read_fp(&raw[32..64], be)?;
+    Some((flag != PointFlag::Infinity).then_some((x, y)))
+}
+
+fn read_g1(bytes: &[u8], be: bool) -> Option<G1Jac> {
+    match read_g1_coordinates(bytes, be)? {
+        Some((x, y)) => G1Jac::from_affine(x, y),
+        None => Some(G1Jac::INF),
+    }
 }
 
 fn write_g1(p: G1Jac, be: bool) -> [u8; 64] {
@@ -1032,26 +1060,36 @@ fn write_g1(p: G1Jac, be: bool) -> [u8; 64] {
     out
 }
 
-fn read_g2(bytes: &[u8], be: bool) -> Option<G2Jac> {
-    if bytes.len() != 128 {
-        return None;
+fn read_fp2(bytes: &[u8], be: bool) -> Option<BnFp2> {
+    // EIP-197 BE encoding: c1 (im) || c0 (re). LE encoding (SIMD-0284): c0 (re) || c1 (im)
+    let (first, second) = (read_fp(&bytes[0..32], be)?, read_fp(&bytes[32..64], be)?);
+    Some(if be { BnFp2 { c0: second, c1: first } } else { BnFp2 { c0: first, c1: second } })
+}
+
+/// The coordinates of an uncompressed point, which can be off the curve. `Some(None)` is infinity.
+#[allow(clippy::option_option)]
+fn read_g2_coordinates(bytes: &[u8], be: bool) -> Option<Option<(BnFp2, BnFp2)>> {
+    let mut raw: [u8; 128] = bytes.try_into().ok()?;
+    if raw == [0u8; 128] {
+        return Some(None);
     }
-    // EIP-197 BE encoding: x_c1 (im) || x_c0 (re) || y_c1 (im) || y_c0 (re)
-    // LE encoding (SIMD-0284): x_c0 (re) || x_c1 (im) || y_c0 (re) || y_c1 (im)
-    let (x, y) = if be {
-        let x1 = read_fp(&bytes[0..32], true)?;
-        let x0 = read_fp(&bytes[32..64], true)?;
-        let y1 = read_fp(&bytes[64..96], true)?;
-        let y0 = read_fp(&bytes[96..128], true)?;
-        (BnFp2 { c0: x0, c1: x1 }, BnFp2 { c0: y0, c1: y1 })
-    } else {
-        let x0 = read_fp(&bytes[0..32], false)?;
-        let x1 = read_fp(&bytes[32..64], false)?;
-        let y0 = read_fp(&bytes[64..96], false)?;
-        let y1 = read_fp(&bytes[96..128], false)?;
-        (BnFp2 { c0: x0, c1: x1 }, BnFp2 { c0: y0, c1: y1 })
-    };
-    G2Jac::from_affine_checked(x, y)
+    let flag = take_flag(&mut raw[if be { 64 } else { 127 }])?;
+    let x = read_fp2(&raw[0..64], be)?;
+    let y = read_fp2(&raw[64..128], be)?;
+    Some((flag != PointFlag::Infinity).then_some((x, y)))
+}
+
+/// A point of the curve, which can be outside the subgroup.
+fn read_g2_on_curve(bytes: &[u8], be: bool) -> Option<G2Jac> {
+    match read_g2_coordinates(bytes, be)? {
+        Some((x, y)) => G2Jac::from_affine(x, y),
+        None => Some(G2Jac::INF),
+    }
+}
+
+/// A point of the subgroup.
+fn read_g2(bytes: &[u8], be: bool) -> Option<G2Jac> {
+    read_g2_on_curve(bytes, be).filter(|p| p.in_subgroup())
 }
 
 fn write_g2(p: G2Jac, be: bool) -> [u8; 128] {
@@ -1102,8 +1140,8 @@ pub fn alt_bn128_g1_mul(input: &[u8], be: bool) -> Option<[u8; 64]> {
 
 pub fn alt_bn128_g2_add(input: &[u8], be: bool) -> Option<[u8; 128]> {
     let padded = validate_bn254_input::<256>(input, be, false)?;
-    let p = read_g2(&padded[0..128], be)?;
-    let q = read_g2(&padded[128..256], be)?;
+    let p = read_g2_on_curve(&padded[0..128], be)?;
+    let q = read_g2_on_curve(&padded[128..256], be)?;
     Some(write_g2(p.add(q), be))
 }
 
@@ -1115,111 +1153,83 @@ pub fn alt_bn128_g2_mul(input: &[u8], be: bool) -> Option<[u8; 128]> {
     Some(write_g2(p.mul_scalar(s), be))
 }
 
-const FLAG_Y_NEG: u8 = 0x80;
-const FLAG_INF: u8 = 0x40;
-
+/// Does not check that the point is on the curve, like Agave.
 pub fn alt_bn128_g1_compress(input: &[u8], be: bool) -> Option<[u8; 32]> {
-    if input.len() != 64 {
-        return None;
-    }
-    if input.iter().all(|&b| b == 0) {
-        return Some([0u8; 32]);
-    }
-    let p = read_g1(input, be)?;
+    let point = read_g1_coordinates(input, be)?;
     let mut out = [0u8; 32];
-    if p.z.is_zero() {
+    if input.iter().all(|&b| b == 0) {
         return Some(out);
     }
-    let (x, y) = p.to_affine();
-    write_fp(x, &mut out, be);
-    if y.is_lex_largest() {
-        if be { out[0] |= FLAG_Y_NEG; } else { out[31] |= FLAG_Y_NEG; }
+    let top = if be { 0 } else { 31 };
+    match point {
+        Some((x, y)) => {
+            write_fp(x, &mut out, be);
+            if y.is_lex_largest() {
+                out[top] |= FLAG_Y_NEG;
+            }
+        }
+        None => out[top] = FLAG_INF,
     }
     Some(out)
 }
 
 pub fn alt_bn128_g1_decompress(input: &[u8], be: bool) -> Option<[u8; 64]> {
-    if input.len() != 32 {
-        return None;
-    }
-    if input.iter().all(|&b| b == 0) {
+    let mut raw: [u8; 32] = input.try_into().ok()?;
+    if raw == [0u8; 32] {
         return Some([0u8; 64]);
     }
-    let mut raw = [0u8; 32];
-    raw.copy_from_slice(input);
-    let flag_byte = if be { raw[0] } else { raw[31] };
-    let y_neg = (flag_byte & FLAG_Y_NEG) != 0;
-    let is_inf = (flag_byte & FLAG_INF) != 0;
-    if be { raw[0] &= 0x3F; } else { raw[31] &= 0x3F; }
-    if is_inf {
-        return if raw == [0u8; 32] && !y_neg { Some([0u8; 64]) } else { None };
-    }
+    let flag = take_flag(&mut raw[if be { 0 } else { 31 }])?;
     let x = read_fp(&raw, be)?;
+    if flag == PointFlag::Infinity {
+        return Some([0u8; 64]);
+    }
     let y2 = x.sq().mul(x).add(BnFp::from_u64(3));
     let mut y = y2.sqrt()?;
-    if y.is_lex_largest() != y_neg {
+    if y.is_lex_largest() != (flag == PointFlag::YNeg) {
         y = y.neg();
     }
     Some(write_g1(G1Jac { x, y, z: BnFp::ONE }, be))
 }
 
+/// Does not check that the point is on the curve, like Agave.
 pub fn alt_bn128_g2_compress(input: &[u8], be: bool) -> Option<[u8; 64]> {
-    if input.len() != 128 {
-        return None;
-    }
-    if input.iter().all(|&b| b == 0) {
-        return Some([0u8; 64]);
-    }
-    let p = read_g2(input, be)?;
+    let point = read_g2_coordinates(input, be)?;
     let mut out = [0u8; 64];
-    if p.z.is_zero() {
+    if input.iter().all(|&b| b == 0) {
         return Some(out);
     }
-    let (x, y) = p.to_affine();
-    if be {
-        write_fp(x.c1, &mut out[0..32], true);
-        write_fp(x.c0, &mut out[32..64], true);
-        if y.is_lex_largest() {
-            out[0] |= FLAG_Y_NEG;
+    let top = if be { 0 } else { 63 };
+    match point {
+        Some((x, y)) => {
+            let (first, second) = if be { (x.c1, x.c0) } else { (x.c0, x.c1) };
+            write_fp(first, &mut out[0..32], be);
+            write_fp(second, &mut out[32..64], be);
+            if y.is_lex_largest() {
+                out[top] |= FLAG_Y_NEG;
+            }
         }
-    } else {
-        write_fp(x.c0, &mut out[0..32], false);
-        write_fp(x.c1, &mut out[32..64], false);
-        if y.is_lex_largest() {
-            out[63] |= FLAG_Y_NEG;
-        }
+        None => out[top] = FLAG_INF,
     }
     Some(out)
 }
 
+/// The point is on the curve, but can be outside the subgroup, like on Agave.
 pub fn alt_bn128_g2_decompress(input: &[u8], be: bool) -> Option<[u8; 128]> {
-    if input.len() != 64 {
-        return None;
-    }
-    if input.iter().all(|&b| b == 0) {
+    let mut raw: [u8; 64] = input.try_into().ok()?;
+    if raw == [0u8; 64] {
         return Some([0u8; 128]);
     }
-    let mut raw = [0u8; 64];
-    raw.copy_from_slice(input);
-    let flag_byte = if be { raw[0] } else { raw[63] };
-    let y_neg = (flag_byte & FLAG_Y_NEG) != 0;
-    let is_inf = (flag_byte & FLAG_INF) != 0;
-    if be { raw[0] &= 0x3F; } else { raw[63] &= 0x3F; }
-    if is_inf {
-        return if raw == [0u8; 64] && !y_neg { Some([0u8; 128]) } else { None };
+    let flag = take_flag(&mut raw[if be { 0 } else { 63 }])?;
+    let x = read_fp2(&raw, be)?;
+    if flag == PointFlag::Infinity {
+        return Some([0u8; 128]);
     }
-    let x = if be {
-        BnFp2 { c0: read_fp(&raw[32..64], true)?, c1: read_fp(&raw[0..32], true)? }
-    } else {
-        BnFp2 { c0: read_fp(&raw[0..32], false)?, c1: read_fp(&raw[32..64], false)? }
-    };
     let y2 = x.sq().mul(x).add(g2_twist_b());
     let mut y = y2.sqrt()?;
-    if y.is_lex_largest() != y_neg {
+    if y.is_lex_largest() != (flag == PointFlag::YNeg) {
         y = y.neg();
     }
-    let g2 = G2Jac::from_affine_checked(x, y)?;
-    Some(write_g2(g2, be))
+    Some(write_g2(G2Jac { x, y, z: BnFp2::ONE }, be))
 }
 
 // --- BN254 Fp6 / Fp12 tower & optimal Ate pairing ---
