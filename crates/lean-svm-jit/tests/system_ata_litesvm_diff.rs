@@ -1,4 +1,4 @@
-//! Clean-room differential test suite proving 1-for-1 Agave / `litesvm 0.18.2` parity for:
+//! Clean-room differential test suite proving 1-for-1 Agave / `litesvm 0.18.5` parity for:
 //! 1. **System Program** (`11111111111111111111111111111111`):
 //!    - `CreateAccount`, `Transfer`, `Assign`, `Allocate`, `CreateAccountWithSeed`,
 //!      `AllocateWithSeed`, `AssignWithSeed`, `TransferWithSeed`, `CreateAccountAllowPrefund`,
@@ -8,7 +8,7 @@
 //!      already-exists, duplicate `funder == wallet`, unsigned funder & read-only funder (`PrivilegeEscalation`).
 //! 3. **Token-2022 ATA** (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL` + `spl_token_2022.so`):
 //!    - `Create` & `CreateIdempotent` verifying `ImmutableOwner` TLV extension bytes, exact
-//!      lamports (`1_513_840`), exact CU, and exact `Program log:` / `Program return:` logs.
+//!      lamports, exact CU, and exact `Program log:` / `Program return:` logs.
 //!
 //! Every test runs in BOTH `JitMode::OnTheFly` and `JitMode::Eager`, asserting identical:
 //! - outcome (`Ok` vs `Err`)
@@ -33,8 +33,13 @@ use solana_signer::Signer;
 use solana_transaction::Transaction;
 
 const MINT_RENT: u64 = 1_461_600;
-const CLASSIC_ATA_RENT: u64 = 1_488_440; // (165 + 128) * 5080
-const TOKEN22_ATA_RENT: u64 = 1_513_840; // (170 + 128) * 5080 (ImmutableOwner extension = 170B)
+fn classic_ata_rent() -> u64 {
+    RefLiteSVM::new().minimum_balance_for_rent_exemption(165)
+}
+/// 170 bytes with the ImmutableOwner extension.
+fn token22_ata_rent() -> u64 {
+    RefLiteSVM::new().minimum_balance_for_rent_exemption(170)
+}
 const FEE_PER_SIG: u64 = 5_000;
 
 fn sys_pid() -> Address {
@@ -454,7 +459,7 @@ impl DualHarness {
         let mut ref_svm = RefLiteSVM::new();
         let mut jit_svm = JitLiteSVM::new().with_jit_mode(mode);
         jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
-            lamports_per_byte_year: 5080, // litesvm's default
+            lamports_per_byte_year: ref_svm.minimum_balance_for_rent_exemption(0) / 128, // litesvm's
             ..Default::default()
         });
         ref_svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
@@ -472,7 +477,7 @@ impl DualHarness {
         self.jit_svm.set_account(pk, acc).unwrap();
     }
 
-    /// Execute identical transaction on BOTH `litesvm 0.18.2` and `lean-svm-jit`, asserting:
+    /// Execute identical transaction on BOTH `litesvm 0.18.5` and `lean-svm-jit`, asserting:
     /// 1. Exact Ok vs Err outcome.
     /// 2. Exact `InstructionError` / `SystemError` / `ProgramError` variant match on Err.
     /// 3. Exact compute units consumed on BOTH Ok AND Err!
@@ -1501,7 +1506,7 @@ fn run_system_program_diff(mode: JitMode) {
     )
     .expect("AssignWithSeed ok");
 
-    // ---- 9. CreateAccountAllowPrefund (SIMD-0312, active in LiteSVM 0.18.2) ----
+    // ---- 9. CreateAccountAllowPrefund (SIMD-0312, active in LiteSVM 0.18.5) ----
     let pf_acc = Keypair::new();
     h.set_both(
         pf_acc.pubkey(),
@@ -1616,7 +1621,7 @@ fn run_classic_ata_diff(mode: JitMode) {
     )
     .expect("init mint");
 
-    // 1. Fresh Create (data = [0]): exact 165B, exact 1_488_440 lamports, exact CU & logs!
+    // 1. Fresh Create (data = [0]): exact 165B, the rent of 165B, exact CU & logs!
     let w1 = Keypair::new().pubkey();
     let ata1 = derive_ata(&w1, &mint.pubkey(), &token_pid());
     let (cu, logs) = h
@@ -1629,7 +1634,7 @@ fn run_classic_ata_diff(mode: JitMode) {
         .expect("Create fresh ATA");
     let acc1 = h.jit_svm.get_account(&ata1).unwrap();
     assert_eq!(acc1.data.len(), 165);
-    assert_eq!(acc1.lamports, CLASSIC_ATA_RENT);
+    assert_eq!(acc1.lamports, classic_ata_rent());
     assert_eq!(acc1.owner, token_pid());
     assert!(logs.iter().any(|l| l == "Program log: Create"), "expected Create log: {logs:?}");
     println!("  [{mode:?}] ClassicATA/Create fresh: cu={cu}, lamports={}, bytes={}", acc1.lamports, acc1.data.len());
@@ -1671,7 +1676,7 @@ fn run_classic_ata_diff(mode: JitMode) {
         &[ata_empty],
     )
     .expect("Create empty data");
-    assert_eq!(h.jit_svm.get_account(&ata_empty).unwrap().lamports, CLASSIC_ATA_RENT);
+    assert_eq!(h.jit_svm.get_account(&ata_empty).unwrap().lamports, classic_ata_rent());
 
     // 5. CreateIdempotent on fresh ATA
     let w_idem = Keypair::new().pubkey();
@@ -1697,13 +1702,13 @@ fn run_classic_ata_diff(mode: JitMode) {
         idem_logs.iter().any(|l| l == "Program log: CreateIdempotent"),
         "expected CreateIdempotent log: {idem_logs:?}"
     );
-    assert_eq!(h.jit_svm.get_account(&ata_idem).unwrap().lamports, CLASSIC_ATA_RENT);
+    assert_eq!(h.jit_svm.get_account(&ata_idem).unwrap().lamports, classic_ata_rent());
 
     // 6. Pre-funded ATA: below rent, exact rent, above rent!
     for (label, prefund, expected_final) in [
-        ("below_rent", 500_000u64, CLASSIC_ATA_RENT),
-        ("exact_rent", CLASSIC_ATA_RENT, CLASSIC_ATA_RENT),
-        ("above_rent", CLASSIC_ATA_RENT + 2_000_000, CLASSIC_ATA_RENT + 2_000_000),
+        ("below_rent", 500_000u64, classic_ata_rent()),
+        ("exact_rent", classic_ata_rent(), classic_ata_rent()),
+        ("above_rent", classic_ata_rent() + 2_000_000, classic_ata_rent() + 2_000_000),
     ] {
         let w = Keypair::new().pubkey();
         let ata = derive_ata(&w, &mint.pubkey(), &token_pid());
@@ -1751,7 +1756,7 @@ fn run_classic_ata_diff(mode: JitMode) {
     .expect("dup funder==wallet Create ok");
     assert_eq!(
         h.jit_svm.get_account(&payer_pk).unwrap().lamports,
-        payer_before - FEE_PER_SIG - CLASSIC_ATA_RENT
+        payer_before - FEE_PER_SIG - classic_ata_rent()
     );
 
     // 8. Unsigned funder -> PrivilegeEscalation!
@@ -1837,7 +1842,7 @@ fn run_token2022_ata_diff(mode: JitMode) {
     .expect("init Token-2022 mint");
 
     // 1. Fresh Token-2022 ATA `Create`: verifies 170B (165B + AccountType(2) + ImmutableOwner TLV),
-    //    exact 1_513_840 lamports, exact CU, and exact `Program return:` + `Program log:`!
+    //    the rent of 170B, exact CU, and exact `Program return:` + `Program log:`!
     let w1 = Keypair::new().pubkey();
     let ata1 = derive_ata(&w1, &mint.pubkey(), &token22_pid());
     let (cu, logs) = h
@@ -1859,7 +1864,7 @@ fn run_token2022_ata_diff(mode: JitMode) {
         .expect("Create Token-2022 ATA");
     let acc1 = h.jit_svm.get_account(&ata1).unwrap();
     assert_eq!(acc1.owner, token22_pid());
-    assert_eq!(acc1.lamports, TOKEN22_ATA_RENT);
+    assert_eq!(acc1.lamports, token22_ata_rent());
     assert_eq!(acc1.data.len(), 170);
     // Token-2022 TLV footer: byte 165 = AccountType::Account (2),
     // bytes 166..168 = ExtensionType::ImmutableOwner (7u16 LE), bytes 168..170 = length (0u16 LE)
@@ -1937,14 +1942,14 @@ fn run_token2022_ata_diff(mode: JitMode) {
     .expect("CreateIdempotent fresh Token-2022 ATA");
     let acc2 = h.jit_svm.get_account(&ata2).unwrap();
     assert_eq!(acc2.data.len(), 170);
-    assert_eq!(acc2.lamports, TOKEN22_ATA_RENT);
+    assert_eq!(acc2.lamports, token22_ata_rent());
     assert_eq!(&acc2.data[165..170], &[2, 7, 0, 0, 0]);
 
     // 5. Pre-funded Token-2022 ATA (below / exact / above rent)
     for (label, prefund, expected_final) in [
-        ("below_rent", 400_000u64, TOKEN22_ATA_RENT),
-        ("exact_rent", TOKEN22_ATA_RENT, TOKEN22_ATA_RENT),
-        ("above_rent", TOKEN22_ATA_RENT + 500_000, TOKEN22_ATA_RENT + 500_000),
+        ("below_rent", 400_000u64, token22_ata_rent()),
+        ("exact_rent", token22_ata_rent(), token22_ata_rent()),
+        ("above_rent", token22_ata_rent() + 500_000, token22_ata_rent() + 500_000),
     ] {
         let w = Keypair::new().pubkey();
         let ata = derive_ata(&w, &mint.pubkey(), &token22_pid());
@@ -2073,7 +2078,7 @@ fn run_token2022_ata_diff(mode: JitMode) {
     .expect("dup funder==wallet Token-2022 ATA ok");
     assert_eq!(
         h.jit_svm.get_account(&payer_pk).unwrap().lamports,
-        payer_before - FEE_PER_SIG - TOKEN22_ATA_RENT
+        payer_before - FEE_PER_SIG - token22_ata_rent()
     );
 }
 
@@ -2081,7 +2086,7 @@ fn run_token2022_ata_diff(mode: JitMode) {
 fn system_program_litesvm_diff_eager_and_onthefly() {
     for mode in [JitMode::OnTheFly, JitMode::Eager] {
         run_system_program_diff(mode);
-        println!("[SYSTEM DIFF ({mode:?})] ALL System Program scenarios 100% EXACT MATCH vs litesvm 0.18.2!");
+        println!("[SYSTEM DIFF ({mode:?})] ALL System Program scenarios 100% EXACT MATCH vs litesvm 0.18.5!");
     }
 }
 
@@ -2089,7 +2094,7 @@ fn system_program_litesvm_diff_eager_and_onthefly() {
 fn classic_spl_token_ata_litesvm_diff_eager_and_onthefly() {
     for mode in [JitMode::OnTheFly, JitMode::Eager] {
         run_classic_ata_diff(mode);
-        println!("[CLASSIC ATA DIFF ({mode:?})] ALL Classic SPL Token ATA scenarios 100% EXACT MATCH vs litesvm 0.18.2!");
+        println!("[CLASSIC ATA DIFF ({mode:?})] ALL Classic SPL Token ATA scenarios 100% EXACT MATCH vs litesvm 0.18.5!");
     }
 }
 
@@ -2097,6 +2102,6 @@ fn classic_spl_token_ata_litesvm_diff_eager_and_onthefly() {
 fn token_2022_ata_litesvm_diff_eager_and_onthefly() {
     for mode in [JitMode::OnTheFly, JitMode::Eager] {
         run_token2022_ata_diff(mode);
-        println!("[TOKEN-2022 ATA DIFF ({mode:?})] ALL Token-2022 ATA (ImmutableOwner) scenarios 100% EXACT MATCH vs litesvm 0.18.2!");
+        println!("[TOKEN-2022 ATA DIFF ({mode:?})] ALL Token-2022 ATA (ImmutableOwner) scenarios 100% EXACT MATCH vs litesvm 0.18.5!");
     }
 }

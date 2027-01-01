@@ -1,6 +1,6 @@
 //! Head-to-head benchmark suite comparing `lean-svm-jit` (Eager, Lazy On-the-Fly Cached,
 //! and Lazy On-the-Fly Uncached / zero global program cache) against Agave's production JIT
-//! (`litesvm = "0.18.2"` / `solana-sbpf 0.26.0`).
+//! (`litesvm = "0.18.5"` / `solana-sbpf 0.26.0`).
 //!
 //! On `x86_64` Linux (e.g. GitHub Actions `ubuntu-latest`), BOTH `litesvm` (`solana-sbpf`)
 //! AND `lean-svm-jit` compile and execute real native x86-64 machine code on hardware!
@@ -325,7 +325,7 @@ fn bench_warm_workload(name: &str, elf: &[u8], rounds: usize) {
 
 #[test]
 fn bench_head_to_head_vs_agave_jit() {
-    eprintln!("\n==================== HEAD-TO-HEAD BENCHMARK: lean-svm-jit vs Agave (litesvm 0.18.2 / solana-sbpf 0.26.0) ====================");
+    eprintln!("\n==================== HEAD-TO-HEAD BENCHMARK: lean-svm-jit vs Agave (litesvm 0.18.5 / solana-sbpf 0.26.0) ====================");
     eprintln!("arch={} (native x86_64 hardware JIT when arch=x86_64)", std::env::consts::ARCH);
 
     // --- Benchmark 1: Cold-start 100 KB (12,500-slot, 100-handler) ELF ---

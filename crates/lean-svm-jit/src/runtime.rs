@@ -110,6 +110,7 @@ pub enum ExecError {
     InvalidAddressLookupTableIndex,
     DuplicateInstruction(u8),
     InvalidProgramForExecution,
+    ProgramAccountNotFound,
     InvalidLoadedAccountsDataSizeLimit,
     HardwareTrap(crate::x64::HardwareTrap),
 }
@@ -1420,6 +1421,14 @@ pub mod compat {
             }
         }
 
+        /// Remembers a message that was charged, so that it is not taken twice.
+        fn record(&mut self, message_hash: [u8; 32]) {
+            if self.history.len() == transaction::HISTORY_CAPACITY {
+                self.history.pop_front();
+            }
+            self.history.push_back(message_hash);
+        }
+
         /// Agave keeps no account with zero lamports, whatever data or owner it still has.
         fn store_account(&mut self, key: [u8; 32], account: RuntimeAccount) {
             if key == SYSVAR_SLOT_HASHES_ID {
@@ -1589,13 +1598,28 @@ pub mod compat {
                 });
             }
 
+            // A program that cannot be loaded fails the transaction after the fee payer was
+            // accepted, so the fee is still paid:
+            // https://github.com/anza-xyz/agave/blob/v4.3.2/svm/src/account_loader.rs#L606-L616
             for ci in msg.instructions() {
                 let program = keys[ci.program_id_index as usize].to_bytes();
                 if !is_builtin_program(&program)
                     && !self.engine.programs.contains_key(&program)
                     && !self.engine.is_closed(&program)
                 {
-                    return Err(rejected(ExecError::InvalidProgramForExecution));
+                    let err = if self.engine.accounts.contains_key(&program) {
+                        ExecError::InvalidProgramForExecution
+                    } else {
+                        ExecError::ProgramAccountNotFound
+                    };
+                    if commit {
+                        self.record(message_hash);
+                        self.commit_failure(payer_key, fee, nonce);
+                    }
+                    return Err(FailedTransactionMetadata {
+                        err,
+                        meta: TransactionMetadata { fee, ..Default::default() },
+                    });
                 }
             }
 
@@ -1628,10 +1652,7 @@ pub mod compat {
 
             // From here on the transaction has executed, whatever its result.
             if commit {
-                if self.history.len() == transaction::HISTORY_CAPACITY {
-                    self.history.pop_front();
-                }
-                self.history.push_back(message_hash);
+                self.record(message_hash);
             }
 
             for (index, ci) in compiled_ixs.iter().enumerate() {

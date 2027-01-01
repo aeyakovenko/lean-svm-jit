@@ -1,5 +1,5 @@
 //! Differential fuzzer comparing `lean_svm_jit::LiteSVM` (BOTH `JitMode::Eager` AND
-//! `JitMode::OnTheFly` lazy basic-block JIT) against real `litesvm = "0.18.2"` (`solana-sbpf 0.26.0`).
+//! `JitMode::OnTheFly` lazy basic-block JIT) against real `litesvm = "0.18.5"` (`solana-sbpf 0.26.0`).
 //!
 //! Tests:
 //! 1. 500+ randomized valid sBPF v3 programs (ALU64/ALU32, signed/unsigned comparisons,
@@ -119,7 +119,7 @@ fn assert_diff_matches(name: &str, elf: &[u8], ix_data: &[u8], init_data: &[u8])
         data: ix_data.to_vec(),
     };
 
-    // 1. Reference real `litesvm = "0.18.2"`
+    // 1. Reference real `litesvm = "0.18.5"`
     let mut ref_svm = RefLiteSVM::new();
     ref_svm.airdrop(&payer_pk, 10_000_000_000).unwrap();
     let ref_load = ref_svm.add_program(prog_id, elf);

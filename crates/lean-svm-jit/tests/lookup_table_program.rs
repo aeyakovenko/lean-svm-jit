@@ -51,20 +51,13 @@ fn skipping() -> Vec<u8> {
     slot_hashes((0..512).map(|i| SLOT - 2 - 2 * i))
 }
 
-struct Pair(Agave, Jit, Units);
-
-#[derive(Clone, Copy, PartialEq)]
-enum Units {
-    Same,
-    /// A store into a read-only account: mainnet, as `litesvm` 0.18.5 does, stops there and takes all units, and so
-    /// does this engine. 0.18.2 finds it only at the end of the instruction.
-    Differ,
-}
+struct Pair(Agave, Jit);
 
 impl Pair {
     fn new() -> Self {
-        let mut pair = Pair(Agave::new().with_feature_set(Agave::mainnet_feature_set()), Jit::new(), Units::Same);
-        let rent = RentData { lamports_per_byte_year: 5080, ..Default::default() }; // litesvm's default
+        let mut pair = Pair(Agave::new().with_feature_set(Agave::mainnet_feature_set()), Jit::new());
+        let lamports_per_byte_year = pair.0.minimum_balance_for_rent_exemption(0) / 128; // litesvm's
+        let rent = RentData { lamports_per_byte_year, ..Default::default() };
         pair.1.engine.set_rent(rent);
         pair.0.warp_to_slot(SLOT);
         pair.1.warp_to_slot(SLOT);
@@ -107,9 +100,7 @@ impl Pair {
         let agave = shown(agave.map(|m| m.compute_units_consumed).map_err(|e| (format!("{:?}", e.err), e.meta.compute_units_consumed)));
         let jit = shown(jit.map(|m| m.compute_units_consumed).map_err(|e| (format!("{:?}", e.err), e.meta.compute_units_consumed)));
         assert_eq!(agave.0, jit.0, "{what}");
-        if self.2 == Units::Same {
-            assert_eq!(agave.1, jit.1, "{what}: compute units");
-        }
+        assert_eq!(agave.1, jit.1, "{what}: compute units");
         for k in keys.iter().chain([&payer().pubkey(), &authority().pubkey()]) {
             let seen = |a: Option<Account>| a.map(|a| (a.lamports, a.owner, a.data));
             assert_eq!(seen(self.0.get_account(k)), seen(self.1.get_account(k)), "{what}: {k}");
@@ -363,11 +354,8 @@ fn a_table_instruction_that_fails_says_why() {
     ];
     for (what, data, ix, error) in cases {
         let mut pair = Pair::new();
-        let minimum = 5080 * (128 + data.len() as u64);
+        let minimum = pair.0.minimum_balance_for_rent_exemption(data.len());
         pair.set(table, TABLES, data, minimum);
-        if what == "read-only" {
-            pair.2 = Units::Differ;
-        }
         assert_eq!(pair.send(what, ix, &[table]).0, error, "{what}");
     }
 }

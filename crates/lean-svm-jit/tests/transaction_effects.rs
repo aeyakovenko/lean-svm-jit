@@ -33,7 +33,7 @@ fn account(lamports: u64, data: Vec<u8>, owner: Address) -> Account {
 fn engine(mode: JitMode) -> Jit {
     let mut jit = Jit::new().with_jit_mode(mode);
     jit.engine.set_rent(lean_svm_jit::syscalls::RentData {
-        lamports_per_byte_year: 5080, // litesvm's default
+        lamports_per_byte_year: litesvm::LiteSVM::new().minimum_balance_for_rent_exemption(0) / 128, // litesvm's
         ..Default::default()
     });
     jit

@@ -1,6 +1,6 @@
 //! Clean-room differential test suite proving `lean-svm-jit`'s default `LiteSVM` / `SvmEngine`
 //! (which automatically deploys the real mainnet `pinocchio_token_program.so` sBPF ELF at
-//! `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`) matches `litesvm 0.18.2` **bit-for-bit** across:
+//! `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`) matches `litesvm 0.18.5` **bit-for-bit** across:
 //! 1. All SPL Token edge-case reproducers (wrong-mint `MintTo` / `TransferChecked`, `CloseAccount`
 //!    with `close_authority`, `Burn` from frozen account, delegate clearing at 0, duplicate-account
 //!    `CloseAccount` sending rent to the owner-signer, wSOL native lamport transfers & close).
@@ -356,7 +356,7 @@ impl DualHarness {
         let mut ref_svm = RefLiteSVM::new();
         let mut jit_svm = JitLiteSVM::new().with_jit_mode(mode);
         jit_svm.engine.set_rent(lean_svm_jit::syscalls::RentData {
-            lamports_per_byte_year: 5080, // litesvm's default
+            lamports_per_byte_year: ref_svm.minimum_balance_for_rent_exemption(0) / 128, // litesvm's
             ..Default::default()
         });
         ref_svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
@@ -386,7 +386,7 @@ impl DualHarness {
         );
     }
 
-    /// Execute identical transaction on BOTH `litesvm 0.18.2` and `lean-svm-jit` and assert:
+    /// Execute identical transaction on BOTH `litesvm 0.18.5` and `lean-svm-jit` and assert:
     /// 1. Identical Ok/Err outcome.
     /// 2. 0 CU delta on Ok.
     /// 3. Bit-exact account lamports, data, owner, and executable on all `watch` accounts (and payer!).
@@ -939,7 +939,7 @@ fn run_fuzz_differential(mode: JitMode, num_cases: usize, seed: u64) {
     }
 
     println!(
-        "[SPL_TOKEN MAINNET DIFF ({mode:?})] {num_cases} randomized cases: ok={ok_count}, err={err_count} — 100% outcome + 0 CU delta + bit-exact account parity vs litesvm 0.18.2!"
+        "[SPL_TOKEN MAINNET DIFF ({mode:?})] {num_cases} randomized cases: ok={ok_count}, err={err_count} — 100% outcome + 0 CU delta + bit-exact account parity vs litesvm 0.18.5!"
     );
     assert!(ok_count >= 100, "fuzz must exercise substantial Ok paths (got {ok_count})");
     assert!(err_count >= 100, "fuzz must exercise substantial Err paths (got {err_count})");
