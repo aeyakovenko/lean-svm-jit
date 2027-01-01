@@ -99,13 +99,14 @@ const FUNDS: u64 = 10_000_000;
 #[derive(Debug, PartialEq)]
 struct Outcome {
     result: &'static str,
+    units: u64,
     a: Option<(u64, usize, Address)>,
     b: Option<(u64, usize, Address)>,
 }
 
 /// The two libraries spell errors differently; the named account errors must still match.
 fn error_kind(error: &str) -> &'static str {
-    ["MissingAccount", "UnbalancedInstruction"]
+    ["MissingAccount", "UnbalancedInstruction", "PrivilegeEscalation"]
         .into_iter()
         .find(|k| error.contains(k))
         .unwrap_or("Err")
@@ -136,12 +137,12 @@ macro_rules! run_on {
         let ix = Instruction { program_id: addr(CALLER_ID), accounts, data: vec![] };
         let msg = Message::new_with_blockhash(&[ix], Some(&payer.pubkey()), &svm.latest_blockhash());
         let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[&payer]).unwrap();
-        let result = match svm.send_transaction(tx) {
-            Ok(_) => "Ok",
-            Err(e) => error_kind(&format!("{:?}", e.err)),
+        let (result, units) = match svm.send_transaction(tx) {
+            Ok(meta) => ("Ok", meta.compute_units_consumed),
+            Err(e) => (error_kind(&format!("{:?}", e.err)), e.meta.compute_units_consumed),
         };
         let view = |a: Option<Account>| a.map(|a| (a.lamports, a.data.len(), a.owner));
-        Outcome { result, a: view(svm.get_account(&addr(A_ID))), b: view(svm.get_account(&addr(B_ID))) }
+        Outcome { result, units, a: view(svm.get_account(&addr(A_ID))), b: view(svm.get_account(&addr(B_ID))) }
     }};
 }
 
@@ -162,18 +163,24 @@ fn add_lamports(p: &mut Asm, account: i32, delta: i32) {
     p.op(0x7b, 8, 2, 0, 0);
 }
 
-/// `sol_invoke_signed_c` to the callee, naming `metas` as writable and passing `infos`.
-fn invoke(p: &mut Asm, metas: &[i32], infos: &[i32]) {
+/// At `fp - 64`, an instruction to the callee with `metas`: an account and its flags, 1 for writable and 0x100 for signer.
+fn store_instruction(p: &mut Asm, metas: &[(i32, i32)]) {
     p.store_addr(-64, 6, CALLEE + KEY); // program id
     p.store_addr(-56, 10, -128); // metas
     p.store_imm(-48, metas.len() as i32);
     p.store_addr(-40, 10, -16); // no data
     p.store_imm(-32, 0);
-    for (i, &account) in metas.iter().enumerate() {
+    for (i, &(account, flags)) in metas.iter().enumerate() {
         let at = -128 + 16 * i as i16;
         p.store_addr(at, 6, account + KEY);
-        p.store_imm(at + 8, 1); // writable, not signer
+        p.store_imm(at + 8, flags);
     }
+}
+
+/// `sol_invoke_signed_c` to the callee, naming `metas` as writable and passing `infos`.
+fn invoke(p: &mut Asm, metas: &[i32], infos: &[i32]) {
+    let writable: Vec<(i32, i32)> = metas.iter().map(|&account| (account, 1)).collect();
+    store_instruction(p, &writable);
     for (i, &account) in infos.iter().enumerate() {
         let at = -320 + 56 * i as i16;
         p.store_addr(at, 6, account + KEY);
@@ -306,6 +313,49 @@ fn invoke_at_stack_program_id(p: &mut Asm) {
     p.addr(4, 10, -16);
     p.op(0xb7, 5, 0, 0, 0);
     p.syscall("sol_invoke_signed_c");
+}
+
+/// Agave checks the accounts of a called instruction, then whether the infos can be read, and only then charges for the
+/// infos. So neither a refused call nor one with unreadable infos pays for them.
+#[test]
+fn a_call_pays_for_its_infos_after_its_accounts_are_checked() {
+    const WRITABLE: i32 = 1;
+    const SIGNER: i32 = 0x100;
+    // Keys that are no account of the caller: one that the transaction has, and one that it does not have.
+    let caller_program = A + OWNER - KEY;
+    let unknown = A + DATA - KEY;
+    let cases: [(&str, &[(i32, i32)], &str); 10] = [
+        ("allowed", &[(A, WRITABLE), (B, 0)], ""),
+        ("no accounts", &[], ""),
+        ("writable", &[(CALLEE, WRITABLE)], "PrivilegeEscalation"),
+        ("signer", &[(A, SIGNER)], "PrivilegeEscalation"),
+        ("second account", &[(A, WRITABLE), (B, SIGNER)], "PrivilegeEscalation"),
+        ("not passed to the caller", &[(caller_program, 0)], "MissingAccount"),
+        ("unknown", &[(unknown, 0)], "MissingAccount"),
+        ("not passed, then signer", &[(caller_program, 0), (A, SIGNER)], "MissingAccount"),
+        ("signer, then not passed", &[(A, SIGNER), (caller_program, 0)], "PrivilegeEscalation"),
+        // The privileges of a repeated account are asked for together, where it stands first.
+        ("repeated", &[(A, 0), (caller_program, 0), (A, SIGNER)], "PrivilegeEscalation"),
+    ];
+    for (case, metas, refused) in cases {
+        for infos in [0, 3, 4, 64, 255, 256] {
+            for unreadable in [0, 0x2_0000_0000 - 8] {
+                let code = caller(|p| {
+                    store_instruction(p, metas);
+                    p.addr(1, 10, -64);
+                    p.imm64(2, unreadable);
+                    p.op(0xb7, 3, 0, 0, infos);
+                    p.op(0xb7, 4, 0, 0, 0);
+                    p.op(0xb7, 5, 0, 0, 0);
+                    p.syscall("sol_invoke_signed_c");
+                });
+                let out = agree(&format!("{case}, {infos} infos at {unreadable:#x}"), &code, true);
+                if !refused.is_empty() {
+                    assert_eq!(out.result, refused, "{case}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

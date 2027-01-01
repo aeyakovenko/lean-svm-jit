@@ -383,6 +383,33 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     refused
 }
 
+/// Why Agave's `prepare_next_cpi_instruction` refuses a call to `callee` with `metas` (key, signer, writable), if it does:
+/// each account and the callee have to be accounts of the caller, and no account gets a privilege that it does not have
+/// there. What the metas of a repeated account ask for is taken together.
+fn refused_accounts(
+    caller: &[InvokeAccount],
+    metas: &[([u8; 32], bool, bool)],
+    pda_signers: &[[u8; 32]],
+    callee: &[u8; 32],
+) -> Option<u64> {
+    for (i, (key, _, _)) in metas.iter().enumerate() {
+        if metas[..i].iter().any(|m| m.0 == *key) {
+            continue;
+        }
+        let asks = |privilege: fn(&([u8; 32], bool, bool)) -> bool| metas[i..].iter().any(|m| m.0 == *key && privilege(m));
+        let held = |privilege: fn(&InvokeAccount) -> bool| caller.iter().any(|a| a.key == *key && privilege(a));
+        if !held(|_| true) {
+            return Some(SYSCALL_ERR_MISSING_ACCOUNT);
+        }
+        if (asks(|m| m.2) && !held(|a| a.is_writable))
+            || (asks(|m| m.1) && !held(|a| a.is_signer) && !pda_signers.contains(key))
+        {
+            return Some(SYSCALL_ERR_PRIVILEGE);
+        }
+    }
+    (!caller.iter().any(|a| a.key == *callee)).then_some(SYSCALL_ERR_MISSING_ACCOUNT)
+}
+
 unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32 {
     let h = &SYSCALL_HASHES;
     let hash = ctx.syscall_hash as u32;
@@ -1579,13 +1606,16 @@ unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32
             return 1;
         }
 
-        // Exact Agave 4.x CPI `account_infos` translation cost: `(account_infos_len * 80) / 250`
-        let account_infos_len = r3;
-        if account_infos_len > 255 {
+        // Agave's order: the accounts of the instruction (`prepare_next_cpi_instruction`), then whether the infos can be
+        // read, then the cost of the infos.
+        if let Some(refusal) = refused_accounts(state.caller_accounts, &cpi_metas, &pda_signers, &callee_pid) {
+            state.custom_error = Some(refusal);
             ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
-        if !consume_cu(ctx, (account_infos_len * 80) / 250) {
+        let account_infos_len = r3;
+        if account_infos_len > 255 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
 
@@ -1605,6 +1635,10 @@ unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
+            // `(account_infos_len * ACCOUNT_INFO_BYTE_SIZE) / cpi_bytes_per_unit`; nothing for no infos
+            if !consume_cu(ctx, (account_infos_len * 80) / 250) {
+                return 1;
+            }
             info_keys.reserve(n_infos);
             caller_info_lens.reserve(n_infos);
             for i in 0..n_infos {
@@ -1640,46 +1674,18 @@ unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32
             }
         }
 
-        // Agave `prepare_next_instruction`, then `translate_accounts`, in that order: every account
-        // of the instruction is an account of the caller with enough privilege, so is the callee
-        // program, and each non-executable account has an info. Those are synced around the call.
-        let mut refusal = None;
-        for &(pk, req_signer, req_writable) in &cpi_metas {
-            let mut held = state.caller_accounts.iter().filter(|a| a.key == pk).peekable();
-            if held.peek().is_none() {
-                refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
-                break;
-            }
-            let (signer, writable) = held.fold((false, false), |(s, w), a| {
-                (s || a.is_signer, w || a.is_writable)
-            });
-            if (req_writable && !writable) || (req_signer && !signer && !pda_signers.contains(&pk)) {
-                refusal = Some(SYSCALL_ERR_PRIVILEGE);
-                break;
-            }
-        }
-        if refusal.is_none() && !state.caller_accounts.iter().any(|a| a.key == callee_pid) {
-            refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
-        }
+        // Each non-executable account of the instruction has an info. Those are synced around the call.
         let mut synced: Vec<[u8; 32]> = Vec::with_capacity(cpi_metas.len());
-        if refusal.is_none() {
-            for &(pk, _, _) in &cpi_metas {
-                if state.caller_accounts.iter().any(|a| a.key == pk && a.account.executable)
-                    || synced.contains(&pk)
-                {
-                    continue;
-                }
-                if !info_keys.contains(&pk) {
-                    refusal = Some(SYSCALL_ERR_MISSING_ACCOUNT);
-                    break;
-                }
-                synced.push(pk);
+        for &(pk, _, _) in &cpi_metas {
+            if state.caller_accounts.iter().any(|a| a.key == pk && a.account.executable) || synced.contains(&pk) {
+                continue;
             }
-        }
-        if refusal.is_some() {
-            state.custom_error = refusal;
-            ctx.exit_code = ExitCode::SyscallAbort as u32;
-            return 1;
+            if !info_keys.contains(&pk) {
+                state.custom_error = Some(SYSCALL_ERR_MISSING_ACCOUNT);
+                ctx.exit_code = ExitCode::SyscallAbort as u32;
+                return 1;
+            }
+            synced.push(pk);
         }
         caller_info_lens.retain(|(pk, _)| synced.contains(pk));
 
