@@ -732,7 +732,7 @@ impl InputMap {
                 .try_fold(0, |_, (off, len)| self.access(addr.wrapping_add(off), len, store))
         };
         let Some(current) = current else { return false };
-        ctx.regions[1] = self.window(current);
+        ctx.previous_input = std::mem::replace(&mut ctx.regions[1], self.window(current));
         ctx.miss_host = self.host_at(addr);
         true
     }

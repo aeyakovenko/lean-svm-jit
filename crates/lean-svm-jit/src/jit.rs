@@ -33,6 +33,7 @@ pub const CTX_INPUT_IS_SPLIT_OFF: i32 = 3360;
 pub const CTX_MISS_ADDR_OFF: i32 = 3368;
 pub const CTX_MISS_SPAN_OFF: i32 = 3376;
 pub const CTX_MISS_HOST_OFF: i32 = 3384;
+pub const CTX_PREVIOUS_INPUT_OFF: i32 = 3392;
 
 /// `syscall_hash` of the calls that ask for another part of the input or the stack (no `u32` hash is this big).
 pub const INPUT_MISS_LOAD: u64 = -1i64 as u64;
@@ -123,7 +124,12 @@ pub struct JitContext {
     pub miss_addr: u64, // offset 3368
     pub miss_span: u64, // offset 3376
     pub miss_host: u64, // offset 3384
+    /// The input region that was `regions[1]` before, if the input is split. Programs go back and
+    /// forth between two accounts a lot, and generated code finds both without asking.
+    pub previous_input: JitRegion, // offset 3392
 }
+
+const _: () = assert!(std::mem::offset_of!(JitContext, previous_input) == CTX_PREVIOUS_INPUT_OFF as usize);
 
 impl Default for JitContext {
     fn default() -> Self {
@@ -145,6 +151,7 @@ impl Default for JitContext {
             miss_addr: 0,
             miss_span: 0,
             miss_host: 0,
+            previous_input: JitRegion::default(),
         }
     }
 }

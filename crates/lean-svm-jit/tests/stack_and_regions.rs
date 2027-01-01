@@ -151,6 +151,10 @@ fn program_as(v0: bool, build: impl Fn(&mut Asm)) -> Vec<u8> {
     p.elf()
 }
 
+fn program(build: impl Fn(&mut Asm)) -> Vec<u8> {
+    program_as(false, build)
+}
+
 /// `litesvm` with every account in a memory region of its own, as on mainnet (see `memory_regions.rs`).
 fn reference() -> Reference {
     let mut features: FeatureSet = Reference::mainnet_feature_set();
@@ -352,4 +356,99 @@ fn clear_stack(v0: bool) {
         assert_eq!(three.run(&format!("called: {name}, v0: {v0}"), *caller, called), *succeeds, "{name}, v0: {v0}");
         assert!(three.run(&format!("after a call: {name}, v0: {v0}"), reader, vec![]));
     }
+}
+
+/// What the program does to its first account when it calls itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Called {
+    Not,
+    Nothing,
+    Changes,
+    Shrinks,
+    Grows,
+    GivesAway,
+}
+
+#[test]
+fn accounts_used_in_turn_keep_their_rules() {
+    use Called::*;
+    let data = |account: u64| FIRST + STRIDE * account + 88;
+    let mut programs = vec![];
+    // the accounts of the program are 0 and 1; 2 is read-only, 3 belongs to somebody else
+    for called in [Not, Nothing, Changes, Shrinks, Grows, GivesAway] {
+        for before in [vec![0, 1], vec![1, 0], vec![0, 2, 0], vec![1, 0, 1, 0, 2], vec![2, 0], vec![3, 0], vec![0]] {
+            // address, whether it is a store
+            for last in [
+                (data(0), true), (data(0), false), (data(0) + 56, false), (data(0) + 56, true), (data(0) + 64, false),
+                (data(0) + 64, true), (data(0) + 60, false), (data(1), true), (data(1) - 4, false), (data(1) + 64, true),
+                (data(2), false), (data(2), true), (data(3), false), (data(3), true), (data(1) + 64 + 10 * 1024, true),
+                (data(0) - 8, false),
+            ] {
+                programs.push((called, before.clone(), last));
+            }
+        }
+    }
+    let ids: Vec<Address> = (0..programs.len()).map(|_| Address::new_unique()).collect();
+    let elves = programs.iter().zip(&ids).map(|((called, before, (addr, store)), id)| {
+        let elf = program(|p| {
+            let mut inner = Asm::default();
+            match called {
+                Changes => inner.store(data(0), 5),
+                Shrinks => inner.store(data(0) - 8, 8),
+                Grows => inner.store(data(0) - 8, 5000),
+                GivesAway => {
+                    for at in 0..8 {
+                        inner.store(data(0) + 8 * at, 0);
+                    }
+                    inner.store(data(0) - 48, 1);
+                }
+                Not | Nothing => {}
+            }
+            inner.ret(0);
+            // its data is one byte, 1 if the program has called itself
+            p.op(0x71, 7, 2, 0, 0);
+            p.op(0x15, 7, 0, (inner.0.len() / 8) as i16, 0);
+            p.0.extend(inner.0);
+            let touch = |p: &mut Asm| {
+                for (i, account) in before.iter().enumerate() {
+                    p.set(8, data(*account));
+                    p.op(0x79, 6, 8, 0, 0);
+                    if *account < 2 {
+                        p.op(0x7a, 8, 0, 8, i as i32 + 1);
+                    }
+                }
+            };
+            touch(p);
+            if *called != Not {
+                p.invoke(*id, 1, 1);
+            }
+            p.set(8, *addr);
+            if *store {
+                p.op(0x7a, 8, 0, 0, 9);
+            } else {
+                p.op(0x79, 6, 8, 0, 0);
+            }
+            if *called == Not {
+                touch(p);
+            }
+            p.ret(0);
+        });
+        (*id, elf)
+    });
+    let mut three = Three::new(&elves.collect::<Vec<_>>());
+    let mut succeeded = 0;
+    for (id, what) in ids.iter().zip(&programs) {
+        let keys: Vec<Address> = (0..4).map(|_| Address::new_unique()).collect();
+        for (i, key) in keys.iter().enumerate() {
+            let owner = if i == 3 { Address::new_from_array([0xEE; 32]) } else { *id };
+            let account = Account { lamports: 100_000_000, data: vec![i as u8 + 1; 64], owner, ..Account::default() };
+            three.set(*key, account);
+        }
+        let mut metas: Vec<AccountMeta> =
+            keys.iter().enumerate().map(|(i, key)| AccountMeta { pubkey: *key, is_signer: false, is_writable: i != 2 }).collect();
+        metas.push(AccountMeta::new_readonly(*id, false));
+        succeeded += three.run(&format!("{what:?}"), *id, metas) as usize;
+    }
+    println!("{succeeded} of {} succeed", programs.len());
+    assert!(succeeded > programs.len() / 4 && succeeded < programs.len() * 3 / 4);
 }
