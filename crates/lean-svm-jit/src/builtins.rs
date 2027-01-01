@@ -14,8 +14,8 @@ use crate::crypto::{
 };
 use crate::memory::InvokeAccount;
 use crate::runtime::{BuiltinError, ExecError};
-use crate::sbpf::{parse_elf, verify_loaded_elf};
-use crate::syscalls::RentData;
+use crate::sbpf::{parse_elf, verify_loaded_elf, Insn, VerifiedProgram};
+use crate::syscalls::{may_be_deployed, RentData};
 
 pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 
@@ -218,6 +218,8 @@ pub fn execute_builtin_with_context(
 /// Execute a built-in / precompile program instruction returning typed Agave `ExecError`
 /// (preserving runtime `InstructionError`s such as `ReadonlyLamportChange`,
 /// `ExternalAccountLamportSpend`, `ModifiedProgramId`, `ReadonlyDataModified`, `MissingAccount`).
+/// `simd_0706` and `call_cost` are for the loader, see [`exec_bpf_loader_upgradeable`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_builtin_typed(
     program_id: &[u8; 32],
     accounts: &mut [InvokeAccount],
@@ -226,6 +228,8 @@ pub(crate) fn execute_builtin_typed(
     slot: u64,
     rent: &RentData,
     tx_ix_datas: &[&[u8]],
+    simd_0706: bool,
+    call_cost: &mut u64,
 ) -> Result<u64, ExecError> {
     if *program_id == SYSTEM_PROGRAM_ID {
         exec_system_program(accounts, data, blockhash, rent).map(|()| 150)
@@ -236,7 +240,7 @@ pub(crate) fn execute_builtin_typed(
             .map(|()| 0)
             .map_err(ExecError::from_program_return)
     } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
-        exec_bpf_loader_upgradeable(accounts, data, slot, rent)
+        exec_bpf_loader_upgradeable(accounts, data, slot, rent, simd_0706, call_cost)
     } else {
         Err(ExecError::ProgramNotFound)
     }
@@ -254,7 +258,7 @@ pub fn execute_builtin_with_full_context(
     rent: &RentData,
     tx_ix_datas: &[&[u8]],
 ) -> Result<u64, u64> {
-    execute_builtin_typed(program_id, accounts, data, blockhash, slot, rent, tx_ix_datas)
+    execute_builtin_typed(program_id, accounts, data, blockhash, slot, rent, tx_ix_datas, false, &mut 0)
         .map_err(exec_error_to_code)
 }
 
@@ -1245,21 +1249,39 @@ fn checked_buffer(buffer: &InvokeAccount, authority: &InvokeAccount) -> Result<V
     }
 }
 
-/// What is deployed has to be a program that this engine runs (`deploy_program!`).
-fn check_program(elf: &[u8]) -> Result<(), ExecError> {
+/// What is deployed has to be a program that this engine runs (`deploy_program!`), and with SIMD-0706 one that
+/// calls only syscalls which can be deployed.
+fn check_program(elf: &[u8], simd_0706: bool) -> Result<(), ExecError> {
     parse_elf(elf)
         .and_then(|elf| verify_loaded_elf(&elf))
+        .ok()
+        .filter(|program| !simd_0706 || syscalls_may_be_deployed(program))
         .map(|_| ())
-        .map_err(|_| ExecError::Builtin(BuiltinError::InvalidAccountData))
+        .ok_or(ExecError::Builtin(BuiltinError::InvalidAccountData))
+}
+
+/// SIMD-0706 looks at every call instruction, also at one that never runs. Before sBPF v3 the calls are not static,
+/// and the proposal leaves those programs as they are.
+fn syscalls_may_be_deployed(program: &VerifiedProgram) -> bool {
+    !program.version.static_syscalls()
+        || program
+            .insns
+            .iter()
+            .flatten()
+            .all(|insn| !matches!(insn, Insn::CallSyscall { hash } if !may_be_deployed(*hash)))
 }
 
 /// The loader's own instructions, in the order of Agave's checks (`solana-bpf-loader-program` 4.3.2,
 /// `process_loader_upgradeable_instruction`). Not made here: mainnet's refusal to deploy sBPF v0 to v2.
+/// With `simd_0706`, `call_cost` is set if a deployment is refused after its call of the System Program: to what the
+/// call has cost, which the instruction pays although it fails.
 fn exec_bpf_loader_upgradeable(
     accounts: &mut [InvokeAccount],
     data: &[u8],
     slot: u64,
     rent: &RentData,
+    simd_0706: bool,
+    call_cost: &mut u64,
 ) -> Result<u64, ExecError> {
     use BuiltinError::*;
     // What the loader costs, and with a call of the System Program
@@ -1348,7 +1370,11 @@ fn exec_bpf_loader_upgradeable(
             sys_transfer_verified(accounts, 0, 1, rent.minimum_balance(pd_len).max(1))?;
             accounts[1].account.owner = BPF_LOADER_UPGRADEABLE_ID;
             accounts[1].account.data = vec![0u8; pd_len];
-            check_program(&elf)?;
+            check_program(&elf, simd_0706).inspect_err(|_| {
+                if simd_0706 {
+                    *call_cost = WITH_CALL - ALONE;
+                }
+            })?;
             let authority = Some(accounts[7].key);
             set_loader_state(&mut accounts[1], &LoaderV3State::ProgramData { slot, authority })?;
             accounts[1].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..][..elf.len()].copy_from_slice(&elf);
@@ -1391,7 +1417,7 @@ fn exec_bpf_loader_upgradeable(
                 LoaderV3State::ProgramData { authority, .. } => check_loader_authority(authority, &accounts[6])?,
                 _ => return err(InvalidAccountData),
             }
-            check_program(&elf)?;
+            check_program(&elf, simd_0706)?;
             let authority = Some(accounts[6].key);
             set_loader_state(&mut accounts[0], &LoaderV3State::ProgramData { slot, authority })?;
             let (code, rest) = accounts[0].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..].split_at_mut(elf.len());
@@ -1534,7 +1560,8 @@ fn exec_bpf_loader_upgradeable(
                 sys_transfer_verified(accounts, 3, 0, required)?;
             }
             accounts[0].account.data.resize(new_len, 0);
-            check_program(&accounts[0].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..])?;
+            // SIMD-0706 is about deployments and upgrades. Agave and Firedancer extend such a program as before.
+            check_program(&accounts[0].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..], false)?;
             set_loader_state(&mut accounts[0], &LoaderV3State::ProgramData { slot, authority })?;
             Ok(if required > 0 { WITH_CALL } else { ALONE })
         }

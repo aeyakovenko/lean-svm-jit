@@ -116,6 +116,10 @@ name = "loader_diff"
 required-features = ["litesvm-compat"]
 
 [[test]]
+name = "simd_0706"
+required-features = ["litesvm-compat"]
+
+[[test]]
 name = "memory_regions"
 required-features = ["litesvm-compat"]
 

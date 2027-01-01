@@ -22,7 +22,7 @@ use crate::memory::{
 };
 use crate::sbpf::{parse_elf, verify_loaded_elf, verify_program, VerifyError, Version};
 use crate::syscalls::{
-    base58_encode, base64_encode, syscall_trampoline, ClockData, RentData, SyscallState,
+    base58_encode, base64_encode, syscall_trampoline, syscall_trampoline_simd_0706, ClockData, RentData, SyscallState,
     SYSCALL_ERR_COPY_OVERLAPPING, SYSCALL_ERR_MISSING_ACCOUNT, SYSCALL_ERR_UNBALANCED, SYSCALL_ERR_PRIVILEGE,
 };
 
@@ -392,6 +392,10 @@ pub struct SvmEngine {
     pub check_sigverify: bool,
     /// SIMD-0392 (`relax_post_exec_min_balance_check`), active by default on mainnet / Agave 4.x.
     pub relax_post_exec_min_balance_check: bool,
+    /// SIMD-0706, off by default: the loader refuses to deploy an sBPF v3 program, or to upgrade to one, that calls
+    /// `sol_alloc_free_` or an unknown syscall, and `sol_alloc_free_` costs 100 compute units. A program that is
+    /// added with [`Self::add_program_bytes`] or [`Self::add_raw_program`] counts as one that was there before.
+    pub simd_0706: bool,
     /// Programs that this transaction deployed, upgraded, extended or closed.
     changed_programs: Vec<[u8; 32]>,
     custom_spl_token: bool,
@@ -427,6 +431,7 @@ impl SvmEngine {
             heap_size: DEFAULT_HEAP_SIZE,
             check_sigverify: false,
             relax_post_exec_min_balance_check: true,
+            simd_0706: false,
             changed_programs: Vec::new(),
             custom_spl_token: false,
             custom_spl_token_2022: false,
@@ -828,7 +833,9 @@ impl SvmEngine {
                     return Err(ExecError::OutOfCompute);
                 }
             }
-            let cost = execute_builtin_typed(
+            // With SIMD-0706: what a refused program has cost in a call of the System Program
+            let mut call_cost = 0;
+            let result = execute_builtin_typed(
                 program_id,
                 accounts,
                 ix_data,
@@ -836,7 +843,17 @@ impl SvmEngine {
                 self.clock.slot,
                 &self.rent,
                 &[],
-            )?;
+                self.simd_0706,
+                &mut call_cost,
+            );
+            if call_cost > 0 {
+                *cu_remaining -= call_cost as i64;
+                if *cu_remaining < 0 {
+                    *cu_remaining = 0;
+                    return Err(ExecError::OutOfCompute);
+                }
+            }
+            let cost = result?;
             if let Some(pre) = pre_snap {
                 // Merge net lamport deltas and data/owner updates across duplicate positions so
                 // untouched duplicate copies can never clobber mutated earlier copies on writeback.
@@ -1039,6 +1056,7 @@ impl SvmEngine {
         let clock = self.clock;
         let rent = self.rent;
         let slot_hashes = self.slot_hashes.clone();
+        let trampoline = if self.simd_0706 { syscall_trampoline_simd_0706 } else { syscall_trampoline };
 
         let mut cpi_exec_err: Option<ExecError> = None;
         let mut cpi_closure = |callee_pid: &[u8; 32],
@@ -1135,7 +1153,7 @@ impl SvmEngine {
         };
         ctx.user_data = &mut syscall_state as *mut SyscallState<'_> as *mut std::ffi::c_void;
 
-        let exit_res = unsafe { jit_prog.run(&mut ctx, syscall_trampoline) };
+        let exit_res = unsafe { jit_prog.run(&mut ctx, trampoline) };
         *cu_remaining = ctx.cu_remaining;
 
         let custom_err = syscall_state.custom_error;

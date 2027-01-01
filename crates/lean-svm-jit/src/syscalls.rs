@@ -264,6 +264,17 @@ impl SyscallHashes {
 /// Compile-time precomputed Murmur3-32 syscall hash table (ZERO runtime hashing per syscall!).
 pub const SYSCALL_HASHES: SyscallHashes = SyscallHashes::compute();
 
+/// SIMD-0706: whether an sBPF v3 program that calls this syscall can be deployed. `sol_alloc_free_` is the only one
+/// that runs and cannot. `sol_curve_decompress` and `sol_curve_pairing_map` do not run here, but validators know them:
+/// their feature (`enable_bls12_381_syscall`) is active on mainnet.
+pub(crate) const fn may_be_deployed(hash: u32) -> bool {
+    const CURVE_DECOMPRESS: u32 = murmur3_32(b"sol_curve_decompress");
+    const CURVE_PAIRING_MAP: u32 = murmur3_32(b"sol_curve_pairing_map");
+    (SYSCALL_HASHES.is_supported(hash) && hash != SYSCALL_HASHES.sol_alloc_free)
+        || hash == CURVE_DECOMPRESS
+        || hash == CURVE_PAIRING_MAP
+}
+
 /// Sentinel stored in `SyscallState::custom_error` when `sol_memcpy_` detects overlapping buffers.
 pub const SYSCALL_ERR_COPY_OVERLAPPING: u64 = u64::MAX - 1;
 /// A CPI is missing its program account, an instruction account or an account info.
@@ -381,6 +392,19 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         map.end_syscall(refused != 0);
     }
     refused
+}
+
+/// [`syscall_trampoline`] with SIMD-0706: every call of `sol_alloc_free_`, to allocate or to free, costs Agave's
+/// `syscall_base_cost`.
+///
+/// # Safety
+/// As for [`syscall_trampoline`].
+pub unsafe extern "C" fn syscall_trampoline_simd_0706(ctx_ptr: u64) -> u32 {
+    let ctx = &mut *(ctx_ptr as *mut JitContext);
+    if ctx.syscall_hash as u32 == SYSCALL_HASHES.sol_alloc_free && !consume_cu(ctx, 100) {
+        return 1;
+    }
+    syscall_trampoline(ctx_ptr)
 }
 
 unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32 {
