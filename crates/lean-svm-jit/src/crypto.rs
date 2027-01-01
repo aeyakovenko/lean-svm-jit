@@ -99,7 +99,50 @@ impl Sha256 {
                 return;
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3") {
+                // SAFETY: the processor has the instructions.
+                unsafe { Self::compress_x86_sha(state, block) };
+                return;
+            }
+        }
         Self::compress_scalar(state, block);
+    }
+
+    /// Four rounds at a time; the instructions want the state as the words `abef` and `cdgh`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sha,sse4.1,ssse3")]
+    unsafe fn compress_x86_sha(state: &mut [u32; 8], block: &[u8; 64]) {
+        use core::arch::x86_64::*;
+        let big_endian = _mm_set_epi64x(0x0c0d0e0f_08090a0b, 0x04050607_00010203);
+        let at = |p: *const u8, i: usize| unsafe { _mm_loadu_si128(p.add(16 * i).cast()) };
+        let words = state.as_ptr().cast::<u8>();
+        let badc = _mm_shuffle_epi32(at(words, 0), 0xB1);
+        let efgh = _mm_shuffle_epi32(at(words, 1), 0x1B);
+        let mut abef = _mm_alignr_epi8(badc, efgh, 8);
+        let mut cdgh = _mm_blend_epi16(efgh, badc, 0xF0);
+        let (abef_before, cdgh_before) = (abef, cdgh);
+        let mut w = [_mm_setzero_si128(); 4]; // the last 16 words of the schedule
+        for i in 0..16 {
+            let next = if i < 4 {
+                _mm_shuffle_epi8(at(block.as_ptr(), i), big_endian)
+            } else {
+                let [a, b, c, d] = [w[i % 4], w[(i + 1) % 4], w[(i + 2) % 4], w[(i + 3) % 4]];
+                _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(a, b), _mm_alignr_epi8(d, c, 4)), d)
+            };
+            w[i % 4] = next;
+            let wk = _mm_add_epi32(next, at(SHA256_K.as_ptr().cast(), i));
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0x0E));
+        }
+        abef = _mm_add_epi32(abef, abef_before);
+        cdgh = _mm_add_epi32(cdgh, cdgh_before);
+        let feba = _mm_shuffle_epi32(abef, 0x1B);
+        let dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+        let out = state.as_mut_ptr().cast::<__m128i>();
+        _mm_storeu_si128(out, _mm_blend_epi16(feba, dchg, 0xF0));
+        _mm_storeu_si128(out.add(1), _mm_alignr_epi8(dchg, feba, 8));
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1766,6 +1809,8 @@ mod tests {
             Sha256::compress_scalar(&mut s_sc, &blk);
             assert_eq!(s_hw, s_sc);
         }
+        #[cfg(target_arch = "x86_64")]
+        println!("SHA instructions of the processor: {}", is_x86_feature_detected!("sha"));
         // NIST "abc" vector
         let h = Sha256::hash_slices(&[b"abc"]);
         assert_eq!(

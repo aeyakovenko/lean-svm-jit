@@ -41,6 +41,10 @@ name = "invalid_syscalls"
 required-features = ["litesvm-compat"]
 
 [[test]]
+name = "bench_calls"
+required-features = ["litesvm-compat"]
+
+[[test]]
 name = "diff_fuzz_litesvm"
 required-features = ["litesvm-compat"]
 

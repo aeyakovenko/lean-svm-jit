@@ -17,6 +17,8 @@ pub const MM_HEAP_START: u64 = 0x3_0000_0000;
 pub const MM_INPUT_START: u64 = 0x4_0000_0000;
 
 pub const STACK_FRAME_SIZE: usize = 4096;
+/// A program gets its stack in steps of this size, see [`InputMap`].
+const STACK_STEP: u64 = 16 * 1024;
 pub const MAX_CALL_DEPTH: usize = 64;
 pub const MAX_PERMITTED_DATA_INCREASE: usize = 10 * 1024;
 pub const BPF_ALIGN_OF_U128: usize = 8;
@@ -571,6 +573,9 @@ pub enum AccountFault {
 /// program may change it. An access has to be inside one region. A store behind the data of a
 /// changeable account, but inside its 10 KiB of room to grow, makes the region longer, also when a
 /// syscall does it.
+///
+/// It also keeps how much of the stack the program has: as much as its checked accesses have reached. That and the
+/// frames of its calls is all that it can have written, so only that has to be cleared after it.
 #[derive(Debug, Clone)]
 pub struct InputMap {
     regions: Vec<InputRegion>,
@@ -579,6 +584,9 @@ pub struct InputMap {
     fault: Option<Fault>,
     /// Whether a syscall ended the program.
     syscall_refused: bool,
+    stack_lent: u64,
+    /// What the program can get, 0 if the whole stack is in `regions[0]` from the start.
+    stack_len: u64,
 }
 
 fn may_change_data(program_id: &[u8; 32], meta: &SerializedAccountMeta, owner: &[u8; 32]) -> bool {
@@ -620,7 +628,7 @@ impl InputMap {
         }
         plain(&mut regions, end, ser.used_len as u64);
         let host = ser.buffer.as_mut_ptr();
-        let map = Self { regions, host, insns, fault: None, syscall_refused: false };
+        let map = Self { regions, host, insns, fault: None, syscall_refused: false, stack_lent: 0, stack_len: 0 };
         let first = map.window(0);
         ser.regions = Some(map);
         first
@@ -659,6 +667,19 @@ impl InputMap {
         None
     }
 
+    /// Whether `len` bytes at `addr` are in the stack. If so, the program has that part of it from now on.
+    fn lend_stack(&mut self, addr: u64, len: u64) -> bool {
+        match (addr - MM_STACK_START).checked_add(len) {
+            Some(end) if end <= self.stack_len => {
+                if end > self.stack_lent {
+                    self.stack_lent = end.next_multiple_of(STACK_STEP).min(self.stack_len);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn window(&self, index: usize) -> JitRegion {
         let r = &self.regions[index];
         JitRegion {
@@ -669,11 +690,19 @@ impl InputMap {
         }
     }
 
-    /// Answer generated code whose access is not inside `ctx.regions[1]`: make the region of the
-    /// access current, or refuse. Merged accesses are checked one by one, since each of them may be
+    /// Answer generated code whose access is not inside `ctx.regions[1]` or `ctx.other_input`: make the region of the
+    /// access current, or refuse. An access behind the part of the stack that the program has gets more of it. Merged accesses are checked one by one, since each of them may be
     /// in a region of its own; the regions are next to each other in host memory as well.
     pub(crate) fn serve_miss(&mut self, ctx: &mut JitContext, store: bool) -> bool {
         let (addr, span, tag) = (ctx.miss_addr, ctx.miss_span as u32, (ctx.miss_span >> 32) as u32);
+        if addr >> 32 == MM_STACK_START >> 32 {
+            if !self.lend_stack(addr, span as u64) {
+                return false;
+            }
+            ctx.regions[0].len = self.stack_lent;
+            ctx.miss_host = ctx.regions[0].host_ptr + (addr - MM_STACK_START);
+            return true;
+        }
         let current = if tag == 0 {
             self.access(addr, span as u64, store)
         } else {
@@ -683,7 +712,12 @@ impl InputMap {
                 .try_fold(0, |_, (off, len)| self.access(addr.wrapping_add(off), len, store))
         };
         let Some(current) = current else { return false };
-        ctx.regions[1] = self.window(current);
+        let window = self.window(current);
+        // A store may have made the region longer that was current already.
+        if ctx.regions[1].vaddr != window.vaddr {
+            ctx.other_input = ctx.regions[1];
+        }
+        ctx.regions[1] = window;
         ctx.miss_host = self.host_at(addr);
         true
     }
@@ -699,6 +733,19 @@ impl InputMap {
 }
 
 impl SerializedInput {
+    /// Gives the program the first part of a stack of `len` bytes, and returns how long that part is.
+    pub(crate) fn start_stack(&mut self, len: usize) -> u64 {
+        let map = self.regions.as_mut().expect("the input is split");
+        map.stack_len = len as u64;
+        map.stack_lent = STACK_STEP.min(map.stack_len);
+        map.stack_lent
+    }
+
+    /// How much of its stack the program got.
+    pub(crate) fn stack_lent(&self) -> usize {
+        self.regions.as_ref().map_or(0, |map| map.stack_lent as usize)
+    }
+
     /// After a CPI, brings the regions of the passed accounts in line with what the callee left.
     /// Returns the region that is current from now on, if the input is split.
     pub(crate) fn refresh_regions(
@@ -757,6 +804,14 @@ fn translate_guest(ctx: &JitContext, vaddr: u64, len: usize, write: bool) -> Opt
     if let Some(map) = map.as_mut().filter(|_| vaddr >> 32 == MM_INPUT_START >> 32) {
         // `regions[1]` may now be shorter than its region, but never longer.
         return map.access(vaddr, len, write).map(|_| map.host_at(vaddr));
+    }
+    if let Some(map) = map.as_mut().filter(|map| vaddr >> 32 == MM_STACK_START >> 32 && map.stack_len != 0) {
+        // `regions[0]` may now be shorter than what the program has, but never longer.
+        if map.lend_stack(vaddr, len) {
+            return Some(ctx.regions[0].host_ptr + (vaddr - MM_STACK_START));
+        }
+        map.fault = Some(Fault { addr: vaddr, len, store: write });
+        return None;
     }
     let regions = if write { &ctx.regions[..3] } else { &ctx.regions[..] };
     let hit = regions.iter().enumerate().find(|(i, r)| {

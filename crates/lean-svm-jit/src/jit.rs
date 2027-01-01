@@ -33,6 +33,7 @@ pub const CTX_INPUT_IS_SPLIT_OFF: i32 = 3360;
 pub const CTX_MISS_ADDR_OFF: i32 = 3368;
 pub const CTX_MISS_SPAN_OFF: i32 = 3376;
 pub const CTX_MISS_HOST_OFF: i32 = 3384;
+pub const CTX_OTHER_INPUT_OFF: i32 = 3392;
 
 /// `syscall_hash` of the calls that ask for another window of the input (no `u32` hash is this big).
 pub const INPUT_MISS_LOAD: u64 = -1i64 as u64;
@@ -123,6 +124,8 @@ pub struct JitContext {
     pub miss_addr: u64, // offset 3368
     pub miss_span: u64, // offset 3376
     pub miss_host: u64, // offset 3384
+    /// The input region that was current before `regions[1]`, or nothing. It may be shorter than its region.
+    pub other_input: JitRegion, // offset 3392
 }
 
 impl Default for JitContext {
@@ -145,6 +148,7 @@ impl Default for JitContext {
             miss_addr: 0,
             miss_span: 0,
             miss_host: 0,
+            other_input: JitRegion::default(),
         }
     }
 }

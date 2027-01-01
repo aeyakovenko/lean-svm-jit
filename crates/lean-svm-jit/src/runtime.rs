@@ -1014,12 +1014,10 @@ impl SvmEngine {
         // Allocate stack & heap regions
         let stack_bytes = MAX_CALL_DEPTH * STACK_FRAME_SIZE;
         let mut stack_buf = match self.stack_pool.pop() {
-            Some(mut buf) if buf.len() == stack_bytes => {
-                buf.fill(0);
-                buf
-            }
+            Some(buf) if buf.len() == stack_bytes => buf, // cleared after its last use
             _ => vec![0u8; stack_bytes],
         };
+        debug_assert!(stack_buf.iter().all(|&b| b == 0));
         let mut heap_buf = match self.heap_pool.pop() {
             Some(mut buf) if buf.len() == self.heap_size => {
                 buf.fill(0);
@@ -1034,7 +1032,9 @@ impl SvmEngine {
         // SIMD-0321: pass instruction data virtual address in `r2`
         ctx.regs[2] = ser.instruction_data_vaddr;
         // Initial frame pointer `r10`: top of first frame (`MM_STACK_START + STACK_FRAME_SIZE`)
-        ctx.regs[10] = if jit_prog.verified.version.manual_stack_frame_bump() {
+        // v1 and v2 use the stack from its end
+        let from_the_end = jit_prog.verified.version.manual_stack_frame_bump();
+        ctx.regs[10] = if from_the_end {
             MM_STACK_START + stack_bytes as u64
         } else {
             MM_STACK_START + STACK_FRAME_SIZE as u64
@@ -1045,7 +1045,7 @@ impl SvmEngine {
         ctx.regions = [
             JitRegion {
                 vaddr: MM_STACK_START,
-                len: stack_buf.len() as u64,
+                len: if from_the_end { stack_bytes as u64 } else { ser.start_stack(stack_bytes) },
                 host_ptr: stack_buf.as_mut_ptr() as u64,
                 writable: 1,
             },
@@ -1176,6 +1176,16 @@ impl SvmEngine {
 
         let custom_err = syscall_state.custom_error;
         drop(syscall_state);
+        // All that the program can have written: where its checked accesses got, and the frames of its calls, whose
+        // accesses at a fixed place below `r10` are not checked. Each call keeps the caller's `r10`, which is never 0.
+        let used = if from_the_end {
+            stack_bytes
+        } else {
+            let calls = ctx.frames.iter().take_while(|f| f.saved_r10 != 0).count();
+            ser.stack_lent().max((calls + 1) * STACK_FRAME_SIZE).min(stack_bytes)
+        };
+        stack_buf[..used].fill(0);
+        debug_assert!(stack_buf.iter().all(|&b| b == 0));
         self.stack_pool.push(stack_buf);
         self.heap_pool.push(heap_buf);
 
