@@ -67,6 +67,9 @@ pub enum BuiltinError {
 /// How deep instructions can nest, the top-level one included.
 const MAX_INSTRUCTION_STACK_DEPTH: usize = 5;
 
+/// How many instructions a transaction can run, calls included.
+pub(crate) const MAX_INSTRUCTION_TRACE_LENGTH: usize = 64;
+
 /// Instruction execution error (maps cleanly to Solana `TransactionError` / `InstructionError`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecError {
@@ -405,6 +408,8 @@ pub struct SvmEngine {
     input_pool: Vec<Vec<u8>>,
     /// The program of each running instruction, the top-level one first.
     running: Vec<[u8; 32]>,
+    /// How many instructions of the transaction have started, calls included.
+    started: usize,
 }
 
 impl Default for SvmEngine {
@@ -437,6 +442,7 @@ impl SvmEngine {
             heap_pool: Vec::new(),
             input_pool: Vec::new(),
             running: Vec::new(),
+            started: 0,
         };
         engine.blockhash = Sha256::hash_slices(&[b"lean-svm-jit-genesis-blockhash"]);
         engine.sync_sysvar_accounts();
@@ -747,9 +753,34 @@ impl SvmEngine {
         Ok(())
     }
 
-    /// Execute a single raw instruction (top-level or CPI).
+    /// Execute a single raw instruction, as the only one of its transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn invoke_instruction(
+        &mut self,
+        program_id: &[u8; 32],
+        ix_data: &[u8],
+        accounts: &mut [InvokeAccount],
+        cu_remaining: &mut i64,
+        logs: &mut Vec<String>,
+        return_data: &mut ([u8; 32], Vec<u8>),
+        stack_height: usize,
+    ) -> Result<(), ExecError> {
+        self.started = 0;
+        self.run_instruction(program_id, ix_data, accounts, cu_remaining, logs, return_data, stack_height)
+    }
+
+    /// Counts an instruction of the transaction that starts.
+    fn start_instruction(&mut self) -> Result<(), ExecError> {
+        if self.started >= MAX_INSTRUCTION_TRACE_LENGTH {
+            return Err(ExecError::Builtin(BuiltinError::MaxInstructionTraceLengthExceeded));
+        }
+        self.started += 1;
+        Ok(())
+    }
+
+    /// Execute the next instruction of the transaction (top-level or CPI).
+    #[allow(clippy::too_many_arguments)]
+    fn run_instruction(
         &mut self,
         program_id: &[u8; 32],
         ix_data: &[u8],
@@ -765,6 +796,7 @@ impl SvmEngine {
         if self.running.last() != Some(program_id) && self.running.contains(program_id) {
             return Err(ExecError::ReentrancyNotAllowed);
         }
+        self.start_instruction()?;
         if stack_height > MAX_INSTRUCTION_STACK_DEPTH {
             return Err(ExecError::CallDepthExceeded);
         }
@@ -1079,7 +1111,7 @@ impl SvmEngine {
                 }
             }
 
-            let res = self.invoke_instruction(
+            let res = self.run_instruction(
                 callee_pid,
                 callee_data,
                 &mut callee_accs,
@@ -1629,6 +1661,7 @@ pub mod compat {
                 self.history.push_back(message_hash);
             }
 
+            self.engine.started = 0;
             for (index, ci) in compiled_ixs.iter().enumerate() {
                 if let Some(at) = instructions_at {
                     let data = &mut working[at].1.data;
@@ -1654,10 +1687,11 @@ pub mod compat {
                     // Like on mainnet a bad signature fails the instruction, so the fee is paid.
                     return_data.1.clear();
                     let datas: Vec<&[u8]> = compiled_ixs.iter().map(|ix| &ix.data[..]).collect();
-                    verify_ed25519_precompile(&ci.data, &datas)
-                        .map_err(ExecError::from_program_return)
+                    self.engine.start_instruction().and_then(|()| {
+                        verify_ed25519_precompile(&ci.data, &datas).map_err(ExecError::from_program_return)
+                    })
                 } else {
-                    self.engine.invoke_instruction(
+                    self.engine.run_instruction(
                         &prog_id,
                         &ci.data,
                         &mut ix_accs,
