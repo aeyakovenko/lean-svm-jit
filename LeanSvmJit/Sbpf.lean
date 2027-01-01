@@ -210,7 +210,8 @@ def decodeAt (ver : Version) (text : ByteArray) (pc : Nat) : Except VerifyError 
   | 0x18 =>
     if ver.disableLddw then throw (.invalidOpcode pc opc)
     let some w2 := readRawWord text (pc + 1) | throw (.truncatedLddw pc)
-    if w2.opc != 0x00 || w2.dst != 0 || w2.src != 0 || w2.off != 0 then
+    -- Solana reads only the opcode and the immediate of the second slot
+    if w2.opc != 0x00 then
       throw (.invalidLddwSecondSlot pc)
     let full : UInt64 := w.imm.toUInt64 ||| (w2.imm.toUInt64 <<< 32)
     return .lddw w.dst full

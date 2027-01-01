@@ -246,7 +246,8 @@ pub fn decode_at(ver: Version, text: &[u8], pc: usize) -> Result<Insn, VerifyErr
                 return bad();
             }
             let w2 = read_raw_word(text, pc + 1).ok_or(VerifyError::TruncatedLddw(pc))?;
-            if w2.opc != 0 || w2.dst != 0 || w2.src != 0 || w2.off != 0 {
+            // Solana reads only the opcode and the immediate of the second slot
+            if w2.opc != 0 {
                 return Err(VerifyError::InvalidLddwSecondSlot(pc));
             }
             let full = (w.imm as u64) | ((w2.imm as u64) << 32);
