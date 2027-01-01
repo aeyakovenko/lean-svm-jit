@@ -495,6 +495,7 @@ fn run_direct_syscall(
         cpi_cb: &mut cpi_cb,
         custom_error: None,
         heap_pos: 0,
+        alloc_free_cost: 0,
     };
 
     let mut ctx = JitContext::default();
@@ -1245,6 +1246,7 @@ fn test_syscalls_memcpy_overlap_pda16_cpi_shrink() {
         cpi_cb: &mut cpi_shrink,
         custom_error: None,
         heap_pos: 0,
+        alloc_free_cost: 0,
     };
     let mut ctx = JitContext::default();
     ctx.cu_remaining = 50_000;

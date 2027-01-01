@@ -245,6 +245,7 @@ fn test_new_zero_dep_syscalls_via_trampoline() {
         cpi_cb: &mut dummy_cpi,
         custom_error: None,
         heap_pos: 0,
+        alloc_free_cost: 0,
     };
 
     let mut ctx = JitContext::default();

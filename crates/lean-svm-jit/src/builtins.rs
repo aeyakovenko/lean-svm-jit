@@ -14,8 +14,8 @@ use crate::crypto::{
 };
 use crate::memory::InvokeAccount;
 use crate::runtime::{BuiltinError, ExecError};
-use crate::sbpf::{parse_elf, verify_loaded_elf};
-use crate::syscalls::RentData;
+use crate::sbpf::{parse_elf, verify_loaded_elf, Insn, VerifiedProgram};
+use crate::syscalls::{RentData, SYSCALL_HASHES};
 
 pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
 
@@ -226,6 +226,7 @@ pub(crate) fn execute_builtin_typed(
     slot: u64,
     rent: &RentData,
     tx_ix_datas: &[&[u8]],
+    reject_invalid_syscalls: bool,
 ) -> Result<u64, ExecError> {
     if *program_id == SYSTEM_PROGRAM_ID {
         exec_system_program(accounts, data, blockhash, rent).map(|()| 150)
@@ -236,7 +237,7 @@ pub(crate) fn execute_builtin_typed(
             .map(|()| 0)
             .map_err(ExecError::from_program_return)
     } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
-        exec_bpf_loader_upgradeable(accounts, data, slot, rent)
+        exec_bpf_loader_upgradeable(accounts, data, slot, rent, reject_invalid_syscalls)
     } else {
         Err(ExecError::ProgramNotFound)
     }
@@ -254,7 +255,7 @@ pub fn execute_builtin_with_full_context(
     rent: &RentData,
     tx_ix_datas: &[&[u8]],
 ) -> Result<u64, u64> {
-    execute_builtin_typed(program_id, accounts, data, blockhash, slot, rent, tx_ix_datas)
+    execute_builtin_typed(program_id, accounts, data, blockhash, slot, rent, tx_ix_datas, false)
         .map_err(exec_error_to_code)
 }
 
@@ -1246,11 +1247,21 @@ fn checked_buffer(buffer: &InvokeAccount, authority: &InvokeAccount) -> Result<V
 }
 
 /// What is deployed has to be a program that this engine runs (`deploy_program!`).
-fn check_program(elf: &[u8]) -> Result<(), ExecError> {
+fn check_program(elf: &[u8]) -> Result<VerifiedProgram, ExecError> {
     parse_elf(elf)
         .and_then(|elf| verify_loaded_elf(&elf))
-        .map(|_| ())
         .map_err(|_| ExecError::Builtin(BuiltinError::InvalidAccountData))
+}
+
+/// As `check_program`, for code that is new: under SIMD-0706 its system calls count too. `ExtendProgram`
+/// brings no new code, so the proposal leaves it alone.
+fn check_new_program(elf: &[u8], reject_invalid_syscalls: bool) -> Result<(), ExecError> {
+    let program = check_program(elf)?;
+    let refused = |insn: &Insn| matches!(insn, Insn::CallSyscall { hash } if !SYSCALL_HASHES.is_deployable(*hash));
+    if reject_invalid_syscalls && program.version.static_syscalls() && program.insns.iter().flatten().any(refused) {
+        return Err(ExecError::Builtin(BuiltinError::InvalidAccountData));
+    }
+    Ok(())
 }
 
 /// The loader's own instructions, in the order of Agave's checks (`solana-bpf-loader-program` 4.3.2,
@@ -1260,6 +1271,7 @@ fn exec_bpf_loader_upgradeable(
     data: &[u8],
     slot: u64,
     rent: &RentData,
+    reject_invalid_syscalls: bool,
 ) -> Result<u64, ExecError> {
     use BuiltinError::*;
     // What the loader costs, and with a call of the System Program
@@ -1348,7 +1360,7 @@ fn exec_bpf_loader_upgradeable(
             sys_transfer_verified(accounts, 0, 1, rent.minimum_balance(pd_len).max(1))?;
             accounts[1].account.owner = BPF_LOADER_UPGRADEABLE_ID;
             accounts[1].account.data = vec![0u8; pd_len];
-            check_program(&elf)?;
+            check_new_program(&elf, reject_invalid_syscalls)?;
             let authority = Some(accounts[7].key);
             set_loader_state(&mut accounts[1], &LoaderV3State::ProgramData { slot, authority })?;
             accounts[1].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..][..elf.len()].copy_from_slice(&elf);
@@ -1391,7 +1403,7 @@ fn exec_bpf_loader_upgradeable(
                 LoaderV3State::ProgramData { authority, .. } => check_loader_authority(authority, &accounts[6])?,
                 _ => return err(InvalidAccountData),
             }
-            check_program(&elf)?;
+            check_new_program(&elf, reject_invalid_syscalls)?;
             let authority = Some(accounts[6].key);
             set_loader_state(&mut accounts[0], &LoaderV3State::ProgramData { slot, authority })?;
             let (code, rest) = accounts[0].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..].split_at_mut(elf.len());
