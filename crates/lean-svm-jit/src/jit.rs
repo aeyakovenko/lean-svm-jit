@@ -542,10 +542,8 @@ fn emit_transfer_to_pc(mode: JitMode, e: &mut Emitter, tgt_pc: usize) {
 fn emit_push_call_frame(ver: Version, e: &mut Emitter, ret_pc: usize) {
     let bump: i32 = if ver.manual_stack_frame_bump() {
         0
-    } else if ver.stack_frame_gaps() {
-        8192
     } else {
-        4096
+        crate::memory::STACK_FRAME_SIZE as i32
     };
     e.emit_all(&[
         X64Insn::Load32(Reg::Rcx, Reg::R15, CTX_CALL_DEPTH_OFF),
@@ -1687,7 +1685,7 @@ pub struct TxWorkspaceConfig {
 impl Default for TxWorkspaceConfig {
     fn default() -> Self {
         Self {
-            stack_bytes: 64 * 4096,         // 256 KiB (sBPF v3)
+            stack_bytes: 64 * 4096,         // 256 KiB
             heap_bytes: 32 * 1024,          // 32 KiB default Solana heap
             input_bytes: 64 * 1024,         // 64 KiB serialized input slab
             code_arena_bytes: 2 * 1024 * 1024, // 2 MiB single upfront W^X mmap

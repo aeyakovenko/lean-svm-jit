@@ -31,10 +31,6 @@ def Version.manualStackFrameBump : Version → Bool
   | .v1 | .v2 => true
   | _         => false
 
-def Version.stackFrameGaps : Version → Bool
-  | .v0 => true
-  | _   => false
-
 def Version.enablePqr : Version → Bool
   | .v2 => true
   | _   => false

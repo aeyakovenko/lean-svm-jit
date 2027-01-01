@@ -293,7 +293,6 @@ def step (prog : VerifiedProgram) (sys : SyscallHandler) (s : VmState) : StepRes
             }
             let bump : UInt64 :=
               if prog.version.manualStackFrameBump then 0
-              else if prog.version.stackFrameGaps then 8192
               else 4096
             .next { s1.setReg 10 (s1.getReg 10 + bump) with frames := f :: s1.frames, pc := tgt }
         | .callSyscall hash =>
@@ -317,7 +316,6 @@ def step (prog : VerifiedProgram) (sys : SyscallHandler) (s : VmState) : StepRes
                 }
                 let bump : UInt64 :=
                   if prog.version.manualStackFrameBump then 0
-                  else if prog.version.stackFrameGaps then 8192
                   else 4096
                 .next { s1.setReg 10 (s1.getReg 10 + bump) with frames := f :: s1.frames, pc := tgt }
         | .exit =>
