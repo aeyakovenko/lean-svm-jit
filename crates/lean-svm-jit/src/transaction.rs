@@ -8,7 +8,7 @@ use crate::builtins::{
 };
 use crate::memory::RuntimeAccount;
 use crate::runtime::{
-    BuiltinError, ExecError, SvmEngine, DEFAULT_FEE_PER_SIG, MAX_COMPUTE_BUDGET,
+    BuiltinError, ExecError, SvmEngine, DEFAULT_FEE_PER_SIG, MAX_COMPUTE_BUDGET, MAX_INSTRUCTION_TRACE_LENGTH,
 };
 use crate::syscalls::RentData;
 use solana_address::Address;
@@ -91,6 +91,9 @@ pub(crate) fn check_form(
     engine: &SvmEngine,
 ) -> Result<Accounts, ExecError> {
     tx.sanitize().map_err(|_| ExecError::SanitizeFailure)?;
+    if tx.message.instructions().len() > MAX_INSTRUCTION_TRACE_LENGTH {
+        return Err(ExecError::SanitizeFailure);
+    }
     let accounts = match &tx.message {
         VersionedMessage::V0(message) => {
             let tables = &message.address_table_lookups;
