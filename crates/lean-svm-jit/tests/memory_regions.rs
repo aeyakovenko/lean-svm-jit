@@ -1,5 +1,6 @@
 //! The data of each account is a region of its own (SIMD-0460): what loads, stores, merged accesses, syscalls and
-//! calls may touch, compared with real `litesvm` in both JIT modes.
+//! calls may touch, compared with real `litesvm` in both JIT modes. So are the stack frames, which have no gap between
+//! them with it.
 
 use agave_feature_set::{account_data_direct_mapping, syscall_parameter_address_restrictions, FeatureSet};
 use agave_feature_set::virtual_address_space_adjustments;
@@ -41,6 +42,30 @@ fn elf(ops: &[Op]) -> Vec<u8> {
         put(at, v, n);
     }
     [elf, text].concat()
+}
+
+/// The same for sBPF v0, which needs a section for the code.
+fn elf_v0(ops: &[Op]) -> Vec<u8> {
+    let text = elf(ops).split_off(120);
+    let names = b"\0.text\0.shstrtab\0";
+    let (size, names_at) = (text.len() as u64, 120 + text.len() as u64);
+    let sections_at = (names_at + names.len() as u64).next_multiple_of(8);
+    let mut elf = vec![0u8; 120];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf.extend([&text[..], names].concat());
+    elf.resize(sections_at as usize + 3 * 64, 0);
+    let mut put = |at: u64, v: u64, n: usize| elf[at as usize..][..n].copy_from_slice(&v.to_le_bytes()[..n]);
+    for (at, v, n) in [(16, 3, 2), (18, 247, 2), (20, 1, 4), (24, 120, 8), (32, 64, 8), (40, sections_at, 8), (52, 64, 2),
+        (54, 56, 2), (56, 1, 2), (58, 64, 2), (60, 3, 2), (62, 2, 2), (64, 1, 4), (68, 5, 4), (72, 120, 8), (80, 120, 8),
+        (88, 120, 8), (96, size, 8), (104, size, 8), (112, 8, 8)] {
+        put(at, v, n);
+    }
+    for (section, values) in [(1, [1 | 1 << 32, 6, 120, 120, size]), (2, [7 | 3 << 32, 0, 0, names_at, names.len() as u64])] {
+        for (i, v) in values.into_iter().enumerate() {
+            put(sections_at + section * 64 + 8 * i as u64, v, 8);
+        }
+    }
+    elf
 }
 
 fn lddw(reg: u8, v: u64) -> [Op; 2] {
@@ -85,7 +110,10 @@ fn name_of(err: String) -> String {
         name = name.strip_prefix(wrapper).unwrap_or(name);
     }
     let end = name.find(|c: char| !c.is_alphanumeric()).unwrap_or(name.len());
-    name[..end].replace("AccessViolation", "ProgramFailedToComplete")
+    match &name[..end] {
+        "AccessViolation" | "CallDepthExceeded" => "ProgramFailedToComplete".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn key(n: usize) -> Address {
@@ -109,7 +137,7 @@ macro_rules! send {
 
 /// Runs every program on the same accounts, the way `with` gives its instruction data.
 macro_rules! run_all {
-    ($svm:expr, $programs:expr) => {{
+    ($svm:expr, $programs:expr, $elf:expr) => {{
         let mut svm = $svm;
         let payer = Keypair::new_from_array([3; 32]);
         svm.airdrop(&payer.pubkey(), FUNDS).unwrap();
@@ -124,7 +152,7 @@ macro_rules! run_all {
                 let account = Account { lamports: FUNDS, data: vec![n as u8 + 1; len as usize], owner, ..Default::default() };
                 svm.set_account(key(n), account).unwrap();
             }
-            svm.add_program(MINE, &elf(ops)).unwrap();
+            svm.add_program(MINE, &$elf(ops)).unwrap();
             svm.expire_blockhash();
             let result = send!(svm, MINE, vec![&payer], metas.clone(), vec![]);
             let data: Vec<Vec<u8>> = (0..ACCOUNTS.len()).map(|n| svm.get_account(&key(n)).unwrap().data).collect();
@@ -136,9 +164,13 @@ macro_rules! run_all {
 
 /// Compares every program on both engines; returns how often each result was seen.
 fn compare(programs: &[Vec<Op>]) -> std::collections::BTreeMap<String, usize> {
-    let expected = run_all!(agave(), programs);
+    compare_as(elf, programs)
+}
+
+fn compare_as(elf: fn(&[Op]) -> Vec<u8>, programs: &[Vec<Op>]) -> std::collections::BTreeMap<String, usize> {
+    let expected = run_all!(agave(), programs, elf);
     for mode in [JitMode::OnTheFly, JitMode::Eager] {
-        let seen = run_all!(Jit::new().with_jit_mode(mode), programs);
+        let seen = run_all!(Jit::new().with_jit_mode(mode), programs, elf);
         let cases = programs.iter().zip(&seen).zip(&expected);
         let wrong: Vec<_> = cases.filter(|((_, seen), expected)| seen != expected).collect();
         for ((ops, seen), expected) in wrong.iter().take(9) {
@@ -319,4 +351,41 @@ fn a_call_changes_what_the_caller_may_touch() {
     }
     assert!(results[..6].iter().filter(|r| *r == "ok").count() == 5, "{results:?}");
     assert!(results[11].contains("ExternalAccountDataModified"), "{results:?}");
+}
+
+/// Each call gets the next 4096 bytes of the stack, 64 in all, in sBPF v0 as in v3.
+#[test]
+fn stack_frames_follow_each_other() {
+    const FRAME: i32 = 4096;
+    let account = lddw(3, data_at(&ACCOUNTS.map(|a| a.0), 0));
+    // Stores two words of the first frame in the account, where the test sees them.
+    let show = [(0x79, 0xa4, -8, 0), (0x7b, 0x43, 0, 0), (0x79, 0xa4, -4096, 0), (0x7b, 0x43, 8, 0)];
+    let at = |from_r10: i32| [(0xbf, 0xa2, 0, 0), (0x07, 2, 0, from_r10)];
+    let mut programs = Vec::new();
+    for frames in [-2, -1, 0, 1, 2, 62, 63, 64, 126, 127] {
+        for near in [-9, -8, -4, 0, 8] {
+            let target = at(frames * FRAME + near);
+            // The first frame writes there, and a called one does.
+            programs.push([&account[..], &target, &[(0x7a, 2, 0, 9)], &show, &EXIT].concat());
+            let call = [(0x7a, 10, -8, 7), (0x7a, 10, -4096, 8), (0x85, 0x10, 0, show.len() as i32 + 2)];
+            programs.push([&account[..], &call, &show, &EXIT, &target, &[(0x7a, 2, 0, 9)], &EXIT].concat());
+        }
+    }
+    for calls in [1, 2, 62, 63, 64, 65] {
+        // Every frame keeps how many calls are left, and adds it up on the way back.
+        programs.push(
+            [
+                &account[..],
+                &[(0xb7, 2, 0, calls), (0xb7, 5, 0, 0), (0x85, 0x10, 0, 3), (0x7b, 0x53, 0, 0)],
+                &EXIT,
+                &[(0x7b, 0x2a, -8, 0), (0x07, 2, 0, -1), (0x15, 2, 1, 0), (0x85, 0x10, 0, -4)],
+                &[(0x79, 0xa4, -8, 0), (0x0f, 0x45, 0, 0), (0x95, 0, 0, 0)],
+            ]
+            .concat(),
+        );
+    }
+    for elf in [elf, elf_v0] {
+        let counts = compare_as(elf, &programs);
+        assert!(counts["ok"] > 40 && counts.len() > 1);
+    }
 }

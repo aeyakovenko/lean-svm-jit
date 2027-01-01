@@ -325,7 +325,6 @@ def emitTransferToPc (mode : JitMode) (s : EmitState) (tgtPc : Nat) : EmitState 
 def emitPushCallFrame (ver : Version) (s : EmitState) (retPc : Nat) : EmitState :=
   let bump : Int32 :=
     if ver.manualStackFrameBump then 0
-    else if ver.stackFrameGaps then 8192
     else 4096
   -- Check call_depth + 1 >= MAX_CALL_DEPTH (i.e., call_depth >= 63)
   let s := s.emitAll

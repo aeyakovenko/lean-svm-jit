@@ -563,10 +563,8 @@ fn emit_sdiv32(e: &mut OptEmitter, dst: Reg, is_mod: bool, check_zero: bool, che
 fn emit_push_call_frame(ver: Version, e: &mut OptEmitter, ret_pc: usize) {
     let bump: i32 = if ver.manual_stack_frame_bump() {
         0
-    } else if ver.stack_frame_gaps() {
-        8192
     } else {
-        4096
+        STACK_FRAME_SIZE as i32
     };
     e.emit_all(&[
         X64Insn::Load32(Reg::Rcx, Reg::R15, CTX_CALL_DEPTH_OFF),
@@ -1753,7 +1751,7 @@ impl Default for ReplayBatchConfig {
     fn default() -> Self {
         Self {
             code_arena_bytes: 16 * 1024 * 1024, // 16 MiB single upfront W^X mmap
-            stack_bytes: 64 * 8192,             // 512 KiB (fits both v0 with gaps & v3!)
+            stack_bytes: 64 * 4096,             // 256 KiB
             heap_bytes: 32 * 1024,              // 32 KiB Solana heap
             input_bytes: 128 * 1024,            // 128 KiB serialized input slab
             max_backpatches_per_program: 8_192,
@@ -2027,8 +2025,7 @@ impl ReplayBatchCache {
         }
 
         let ver = self.programs[slot].verified.version;
-        let frame_mult = if ver.stack_frame_gaps() { 2 } else { 1 };
-        let req_stack = (MAX_CALL_DEPTH as usize) * STACK_FRAME_SIZE * frame_mult;
+        let req_stack = (MAX_CALL_DEPTH as usize) * STACK_FRAME_SIZE;
         if req_stack > self.stack_buf.len() {
             return Err(x64::HardwareTrap::StackFault(0));
         }
@@ -2282,7 +2279,7 @@ pub enum FixedBatchError {
     InputExceedsFixedSlab,
     /// `prog.num_slots + 2 > cfg.pc_table_pool_slots`.
     ProgramExceedsPcPool,
-    /// Required stack (`64 * 4096` or `64 * 8192`) exceeds `cfg.stack_bytes`.
+    /// Required stack (`64 * 4096`) exceeds `cfg.stack_bytes`.
     StackExceedsFixedSlab,
     /// Underlying x86-64 hardware trap (never triggered on verified bytecode).
     HardwareTrap(x64::HardwareTrap),
@@ -2307,7 +2304,7 @@ pub struct FixedBatchConfig {
     pub backpatch_pool_cap: usize,
     /// Single upfront W^X executable code arena (`FixedNativeArena`, 1 `mmap` total).
     pub code_arena_bytes: usize,
-    /// Fixed guest stack slab (`64 * 8192 = 512 KiB` handles both sBPF v0 with gaps & v3).
+    /// Fixed guest stack slab (`64 * 4096 = 256 KiB`).
     pub stack_bytes: usize,
     /// Fixed guest heap slab (`32 KiB` default, up to `256 KiB`).
     pub heap_bytes: usize,
@@ -2323,7 +2320,7 @@ impl Default for FixedBatchConfig {
             dirty_pool_cap: 65_536,             // 512 KiB fixed dirty-pc pool
             backpatch_pool_cap: 32_768,         // 512 KiB fixed backpatch pool
             code_arena_bytes: 16 * 1024 * 1024, // 16 MiB fixed W^X arena (1 mmap)
-            stack_bytes: 64 * 8192,             // 512 KiB
+            stack_bytes: 64 * 4096,             // 256 KiB
             heap_bytes: 32 * 1024,              // 32 KiB
             input_bytes: 128 * 1024,            // 128 KiB
         }
@@ -2717,8 +2714,7 @@ impl FixedBatchJitCache {
         if input_len > self.input_buf.len() {
             return Err(FixedBatchError::InputExceedsFixedSlab);
         }
-        let frame_mult = if prog.version.stack_frame_gaps() { 2 } else { 1 };
-        let req_stack = (MAX_CALL_DEPTH as usize) * STACK_FRAME_SIZE * frame_mult;
+        let req_stack = (MAX_CALL_DEPTH as usize) * STACK_FRAME_SIZE;
         if req_stack > self.stack_buf.len() {
             return Err(FixedBatchError::StackExceedsFixedSlab);
         }

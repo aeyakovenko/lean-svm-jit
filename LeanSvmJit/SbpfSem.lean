@@ -430,7 +430,6 @@ def stepInsn (prog : VerifiedProgram) (sys : SyscallHandler) (st : VmState) : St
           }
           let bump : UInt64 :=
             if prog.version.manualStackFrameBump then 0
-            else if prog.version.stackFrameGaps then 8192
             else 4096
           let st' := { st.setReg 10 (st.getReg 10 + bump) with
                        frames := st.frames.push frame, pc := tgt }
@@ -462,7 +461,6 @@ def stepInsn (prog : VerifiedProgram) (sys : SyscallHandler) (st : VmState) : St
               }
               let bump : UInt64 :=
                 if prog.version.manualStackFrameBump then 0
-                else if prog.version.stackFrameGaps then 8192
                 else 4096
               let st' := { st.setReg 10 (st.getReg 10 + bump) with
                            frames := st.frames.push frame, pc := tgt }

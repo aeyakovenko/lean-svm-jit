@@ -28,9 +28,6 @@ impl Version {
     pub const fn manual_stack_frame_bump(self) -> bool {
         matches!(self, Self::V1 | Self::V2)
     }
-    pub const fn stack_frame_gaps(self) -> bool {
-        matches!(self, Self::V0)
-    }
     pub const fn enable_pqr(self) -> bool {
         matches!(self, Self::V2)
     }
