@@ -1830,6 +1830,7 @@ unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32
                     ser.refresh_regions(&state.program_id, state.caller_accounts, &synced)
                 {
                     ctx.regions[1] = r;
+                    ctx.other_input = Default::default();
                 }
                 if ctx.cu_remaining < 0 {
                     ctx.exit_code = ExitCode::OutOfCompute as u32;
