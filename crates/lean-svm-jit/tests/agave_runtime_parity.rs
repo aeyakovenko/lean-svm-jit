@@ -1,6 +1,7 @@
 //! Runtime-layer parity with Agave (real `litesvm`): account removal at commit, which accounts a
 //! CPI needs and syncs, and syscall argument checks. Every case runs on both and must agree.
 
+use lean_svm_jit::sbpf::{verify_program, VerifyError, Version};
 use lean_svm_jit::crypto::murmur3_32;
 use lean_svm_jit::{JitMode, LiteSVM as Jit};
 use litesvm::LiteSVM as Agave;
@@ -410,4 +411,44 @@ fn syscall_argument_checks_match() {
         both("sol_try_find_program_address", [HEAP + 1024, 0, id, HEAP + 320, HEAP + bump]);
     }
     assert!(ok > 10 && failed > 10, "the cases must cover both sides: {ok} ok, {failed} failed");
+}
+
+#[test]
+fn only_the_opcode_and_immediate_of_a_wide_loads_second_slot_count() {
+    let value = 0x7654_3210_1234_5678u64;
+    let rest = [(0u8, 0u8, 0i16), (1, 0, 0), (0, 1, 0), (0, 0, 1), (10, 10, -1), (15, 15, i16::MIN), (6, 7, 0x0595)];
+    for (dst, src, off) in rest {
+        for d in 0..10u8 {
+            let (same, count) = ((d + 1) % 10, (d + 2) % 10);
+            // Five times: load it, put it together in another register, and fail if they differ
+            let program = |value: u64, second: u8| {
+                let mut p = Asm::default();
+                p.op(0xb7, count, 0, 0, 5);
+                p.op(0x18, d, 0, 0, value as u32 as i32);
+                p.op(second, dst, src, off, (value >> 32) as i32);
+                p.op(0xb7, same, 0, 0, 0x7654_3210);
+                p.op(0x67, same, 0, 0, 32);
+                p.op(0x47, same, 0, 0, 0x1234_5678);
+                p.op(0x1d, d, same, 2, 0);
+                p.op(0xb7, 0, 0, 0, 1);
+                p.op(0x95, 0, 0, 0, 0);
+                p.op(0x07, count, 0, 0, -1);
+                p.op(0x55, count, 0, -10, 0);
+                p
+            };
+            let case = format!("r{d}, second slot {dst} {src} {off}");
+            assert_eq!(agree(&case, &program(value, 0).finish(), false).result, "Ok", "{case}");
+            assert_eq!(agree(&case, &program(value ^ (1 << 40), 0).finish(), false).result, "Err", "{case}");
+            for version in [Version::V0, Version::V1, Version::V3] {
+                let verdict = |second: u8| {
+                    let mut p = program(value, second);
+                    p.op(0xb7, 0, 0, 0, 0);
+                    p.op(0x95, 0, 0, 0, 0);
+                    verify_program(version, &p.0, 0)
+                };
+                assert!(verdict(0).is_ok(), "{case} {version:?}");
+                assert!(matches!(verdict(0xb7), Err(VerifyError::InvalidLddwSecondSlot(1))), "{case} {version:?}");
+            }
+        }
+    }
 }
