@@ -9496,14 +9496,9 @@ fn emit_lazy_sw_call_hot(e: &mut FastEmitter, t: usize, sw_code: u8) {
 #[inline(always)]
 fn emit_transfer(e: &mut FastEmitter, target_pc: isize, fallthrough_pc: Option<usize>) {
     if e.lazy_batch_mode {
-        if e.lazy_sw_mode && e.callee_body_kind != CalleeFrameKind::Full {
-            let needs_mat = target_pc < 0
-                || (target_pc as usize) >= e.num_slots
-                || e.callee_body_kind_at(target_pc as usize) != e.callee_body_kind;
-            if needs_mat {
-                if let Some(mlbl) = callee_materialize_lbl(e.callee_body_kind) {
-                    e.call_hot(mlbl);
-                }
+        if e.lazy_sw_mode {
+            if let Some(mlbl) = frame_needed_at(e, target_pc) {
+                e.call_hot(mlbl);
                 if target_pc >= 0 && (target_pc as usize) < e.num_slots {
                     emit_lazy_edge_hot(e, 0, 0, target_pc as usize);
                 } else {
@@ -9540,6 +9535,32 @@ fn emit_transfer(e: &mut FastEmitter, target_pc: isize, fallthrough_pc: Option<u
         ]);
         e.jmp_hot(LBL_EPILOGUE);
     }
+}
+
+/// The helper that gives a shrink-wrapped callee the frame of a plain call, if it is left for `target_pc`: code outside,
+/// or that was not compiled with it. It may run only once, as for some callees it moves `r10` by a frame.
+#[inline(always)]
+fn frame_needed_at(e: &FastEmitter, target_pc: isize) -> Option<u32> {
+    if e.callee_body_kind == CalleeFrameKind::Full
+        || (target_pc >= 0
+            && (target_pc as usize) < e.num_slots
+            && e.callee_body_kind_at(target_pc as usize) == e.callee_body_kind)
+    {
+        return None;
+    }
+    callee_materialize_lbl(e.callee_body_kind)
+}
+
+/// `emit_transfer`, after the callee got its frame if it needs one at `target_pc`. In a lazy batch `emit_transfer` sees
+/// to that itself.
+#[inline(always)]
+fn emit_transfer_with_frame(e: &mut FastEmitter, target_pc: isize, fallthrough_pc: Option<usize>) {
+    if !e.lazy_sw_mode {
+        if let Some(lbl) = frame_needed_at(e, target_pc) {
+            e.call_hot(lbl);
+        }
+    }
+    emit_transfer(e, target_pc, fallthrough_pc);
 }
 
 /// Emit a native hardware-RSB `call rel32` to internal sBPF callee `target_pc`, followed by
@@ -12033,23 +12054,7 @@ fn emit_sbpf_insn(
         // ---- JMP64 ----
         0x05 => {
             let target_pc = (pc as isize) + 1 + (o16 as isize);
-            if e.callee_body_kind != CalleeFrameKind::Full
-                && (target_pc < 0
-                    || (target_pc as usize) >= e.num_slots
-                    || e.callee_body_kind_at(target_pc as usize) != e.callee_body_kind)
-            {
-                let mlbl = match e.callee_body_kind {
-                    CalleeFrameKind::PureLeaf => LBL_MATERIALIZE_LEAF,
-                    CalleeFrameKind::R6Only => LBL_MATERIALIZE_R6ONLY,
-                    CalleeFrameKind::NoR69 => LBL_MATERIALIZE_NOR69,
-                    CalleeFrameKind::R6Stack => LBL_MATERIALIZE_R6STACK,
-                    CalleeFrameKind::R6R7 => LBL_MATERIALIZE_R6R7,
-                    CalleeFrameKind::R6R7R8 => LBL_MATERIALIZE_R6R7R8,
-                    CalleeFrameKind::Full => unreachable!(),
-                };
-                e.call_hot(mlbl);
-            }
-            emit_transfer(e, target_pc, fallthrough_pc);
+            emit_transfer_with_frame(e, target_pc, fallthrough_pc);
             (1, true)
         }
         0x15 | 0x25 | 0x35 | 0x45 | 0x55 | 0x65 | 0x75 | 0xa5 | 0xb5 | 0xc5 | 0xd5 => {
@@ -15852,23 +15857,7 @@ fn emit_block_body(
                         }
                         e.fast_rr(1, 0x01, xd, xb); // add rd, rb (sets CF = (rd <u ra) AND ZF = (rd == 0)!)
                     }
-                    let materialize_lbl = if e.callee_body_kind != CalleeFrameKind::Full
-                        && (t_exit < 0
-                            || (t_exit as usize) >= e.num_slots
-                            || e.is_cold_target(t_exit as usize))
-                    {
-                        match e.callee_body_kind {
-                            CalleeFrameKind::PureLeaf => Some(LBL_MATERIALIZE_LEAF),
-                            CalleeFrameKind::R6Only => Some(LBL_MATERIALIZE_R6ONLY),
-                            CalleeFrameKind::NoR69 => Some(LBL_MATERIALIZE_NOR69),
-                            CalleeFrameKind::R6Stack => Some(LBL_MATERIALIZE_R6STACK),
-                            CalleeFrameKind::R6R7 => Some(LBL_MATERIALIZE_R6R7),
-                            CalleeFrameKind::R6R7R8 => Some(LBL_MATERIALIZE_R6R7R8),
-                            CalleeFrameKind::Full => None,
-                        }
-                    } else {
-                        None
-                    };
+                    let materialize_lbl = frame_needed_at(e, t_exit);
                     if !e.pure_leaf_zero_push
                         && materialize_lbl.is_none()
                         && (e.eager || e.lazy_batch_mode)
@@ -21576,23 +21565,7 @@ fn emit_loop_optimized_block(
         if e.global_rcx_r10 && need_loop_exit_rcx_restore {
             e.emit_hot(X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF));
         }
-        if e.callee_body_kind != CalleeFrameKind::Full
-            && (target_pc < 0
-                || (target_pc as usize) >= e.num_slots
-                || e.callee_body_kind_at(target_pc as usize) != e.callee_body_kind)
-        {
-            let mlbl = match e.callee_body_kind {
-                CalleeFrameKind::PureLeaf => LBL_MATERIALIZE_LEAF,
-                CalleeFrameKind::R6Only => LBL_MATERIALIZE_R6ONLY,
-                CalleeFrameKind::NoR69 => LBL_MATERIALIZE_NOR69,
-                CalleeFrameKind::R6Stack => LBL_MATERIALIZE_R6STACK,
-                CalleeFrameKind::R6R7 => LBL_MATERIALIZE_R6R7,
-                CalleeFrameKind::R6R7R8 => LBL_MATERIALIZE_R6R7R8,
-                CalleeFrameKind::Full => unreachable!(),
-            };
-            e.call_hot(mlbl);
-        }
-        emit_transfer(e, target_pc, ft);
+        emit_transfer_with_frame(e, target_pc, ft);
     };
 
     let cold_slow_loop = e.eager && !e.cold_emit_mode;

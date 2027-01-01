@@ -1248,6 +1248,7 @@ fn check_against_interpreter(name: &str, text: &[u8], entry: usize, mut regs: [u
             assert_eq!(ctx.regs[..10], want.regs[..10], "{name}, lazy={lazy}: registers");
             assert_eq!(m1, regions[1].1, "{name}, lazy={lazy}: account 1");
             assert_eq!(m2, regions[2].1, "{name}, lazy={lazy}: account 2");
+            assert!(stack == regions[0].1, "{name}, lazy={lazy}: stack");
         }
     }
 }
@@ -1468,5 +1469,130 @@ fn issue16_random_fused_blocks_match_interpreter() {
             regs[r] = [0, 1, A1 + 8, A2 + 16][pick(4) as usize];
         }
         check_against_interpreter(&format!("case {case}"), &text, 0, regs, &numbered_bytes(1), &numbered_bytes(101));
+    }
+}
+
+// ============================================================================
+// Issue #67: a callee without a frame of its own that is left for code compiled elsewhere
+// ============================================================================
+
+/// The caller keeps values in r6..r9 and on its stack around three calls. The callee saves little or nothing, by what it
+/// uses, and leaves through `exit_shape` for a target near or far: far is outside the code that is compiled with it. There
+/// it uses all registers and its stack, so that they have to be as after a plain call.
+#[test]
+fn issue67_a_callee_is_left_in_every_way_near_and_far() {
+    const CALLEE: usize = 24;
+    // What the callee uses, which decides what is saved for it.
+    let uses: [(&str, &[u64]); 7] = [
+        ("nothing", &[]),
+        ("r6", &[enc(0xb7, 6, 0, 0, 61)]),
+        ("stack", &[enc(0x7b, 10, 1, -16, 0)]),
+        ("r6 and stack", &[enc(0xb7, 6, 0, 0, 61), enc(0x7b, 10, 1, -16, 0)]),
+        ("r6, r7", &[enc(0xb7, 6, 0, 0, 61), enc(0xb7, 7, 0, 0, 71)]),
+        ("r6, r7, r8", &[enc(0xb7, 6, 0, 0, 61), enc(0xb7, 7, 0, 0, 71), enc(0xb7, 8, 0, 0, 81)]),
+        ("all", &[enc(0xb7, 6, 0, 0, 61), enc(0xb7, 7, 0, 0, 71), enc(0xb7, 8, 0, 0, 81), enc(0xb7, 9, 0, 0, 91)]),
+    ];
+    // Code that jumps to the target or goes on behind it. `LEAVE` stands for the offset.
+    const LEAVE: i16 = i16::MAX;
+    let shapes: [(&str, &[u64]); 11] = [
+        ("ja", &[enc(0x05, 0, 0, LEAVE, 0)]),
+        ("jeq", &[enc(0x1d, 3, 4, LEAVE, 0)]),
+        ("jne, then ja", &[enc(0x5d, 3, 4, 1, 0), enc(0x05, 0, 0, LEAVE, 0)]),
+        ("loop, left at its head", &[enc(0x1d, 3, 4, LEAVE, 0), enc(0x07, 5, 0, 0, 1), enc(0xa5, 5, 0, -3, 15)]),
+        ("loop, left in the middle", &[
+            enc(0x07, 5, 0, 0, 1),
+            enc(0x1d, 5, 3, LEAVE, 0),
+            enc(0x07, 0, 0, 0, 3),
+            enc(0xa5, 5, 0, -4, 15),
+        ]),
+        ("loop, left at its end", &[enc(0x07, 5, 0, 0, 1), enc(0xa5, 5, 0, -2, 15), enc(0x05, 0, 0, LEAVE, 0)]),
+        ("loop over account bytes", &[
+            enc(0xbf, 0, 1, 0, 0),
+            enc(0x0f, 0, 5, 0, 0),
+            enc(0x71, 0, 0, 0, 0),
+            enc(0x1d, 0, 3, LEAVE, 0),
+            enc(0x07, 5, 0, 0, 1),
+            enc(0xa5, 5, 0, -6, 15),
+        ]),
+        ("loop that compares two accounts", &[
+            enc(0xbf, 0, 1, 0, 0),
+            enc(0x0f, 0, 5, 0, 0),
+            enc(0x71, 0, 0, 0, 0),
+            enc(0xbf, 4, 2, 0, 0),
+            enc(0x0f, 4, 5, 0, 0),
+            enc(0x71, 4, 4, 0, 0),
+            enc(0x5d, 0, 4, LEAVE, 0),
+            enc(0x07, 5, 0, 0, 1),
+            enc(0xa5, 5, 0, -9, 32),
+        ]),
+        ("length check", &[enc(0xa5, 3, 0, LEAVE, 4), enc(0x07, 3, 0, 0, -4), enc(0xbf, 0, 3, 0, 0)]),
+        ("overflow check", &[
+            enc(0xbf, 5, 3, 0, 0),
+            enc(0x0f, 5, 4, 0, 0),
+            enc(0xb7, 0, 0, 0, 1),
+            enc(0xad, 5, 3, 1, 0),
+            enc(0xb7, 0, 0, 0, 0),
+            enc(0x57, 0, 0, 0, 1),
+            enc(0x55, 0, 0, LEAVE, 0),
+            enc(0x15, 5, 0, 1, 0),
+            enc(0x07, 5, 0, 0, 1),
+        ]),
+        ("comparison as a number", &[
+            enc(0xb7, 0, 0, 0, 1),
+            enc(0x1d, 3, 4, 1, 0),
+            enc(0xb7, 0, 0, 0, 0),
+            enc(0x55, 0, 0, LEAVE, 0),
+        ]),
+    ];
+    for (used, prologue) in uses {
+        for (shape, code) in shapes {
+            for distance in [40usize, 255, 256, 300, 700] {
+                let mut text = vec![
+                    enc(0xb7, 6, 0, 0, 1006),
+                    enc(0xb7, 7, 0, 0, 1007),
+                    enc(0xb7, 8, 0, 0, 1008),
+                    enc(0xb7, 9, 0, 0, 1009),
+                    enc(0x7a, 10, 0, -8, 7),
+                ];
+                for round in 0..3 {
+                    text.push(enc(0xb7, 5, 0, 0, 0));
+                    text.push(enc(0x85, 0, 0, 0, CALLEE as i32));
+                    text.push(enc(0x7b, 10, 0, -24 - 8 * round, 0));
+                }
+                text.push(enc(0x79, 5, 10, -8, 0));
+                text.push(enc(0x95, 0, 0, 0, 0));
+                text.resize(CALLEE, enc(0x95, 0, 0, 0, 0));
+                text.extend(prologue);
+                for insn in code {
+                    let leave = (insn >> 16) as u16 as i16 == LEAVE;
+                    let off = (CALLEE + distance - text.len() - 1) as u64;
+                    text.push(if leave { (insn & !0xffff_0000) | (off << 16) } else { *insn });
+                }
+                text.push(enc(0x07, 0, 0, 0, 2));
+                text.resize(CALLEE + distance, enc(0x95, 0, 0, 0, 0));
+                text.extend([
+                    enc(0x7b, 10, 6, -8, 0),
+                    enc(0x7b, 10, 7, -16, 0),
+                    enc(0x7b, 10, 8, -32, 0),
+                    enc(0x7b, 10, 9, -40, 0),
+                    enc(0xb7, 6, 0, 0, 62),
+                    enc(0xb7, 7, 0, 0, 72),
+                    enc(0xb7, 8, 0, 0, 82),
+                    enc(0xb7, 9, 0, 0, 92),
+                    enc(0xb7, 0, 0, 0, 5),
+                    enc(0x95, 0, 0, 0, 0),
+                ]);
+                let text = pack(&text);
+                let (one, mut two) = (numbered_bytes(1), numbered_bytes(1));
+                two[20] = 0;
+                for (r3, r4) in [(0, 0), (9, 9), (9, 4), (3, 8), (u64::MAX, 2), (12, u64::MAX)] {
+                    let mut regs = [0u64; 11];
+                    regs[3] = r3;
+                    regs[4] = r4;
+                    let name = format!("callee uses {used}, {shape}, target {distance} on, r3 = {r3}, r4 = {r4}");
+                    check_against_interpreter(&name, &text, 0, regs, &one, &two);
+                }
+            }
+        }
     }
 }
