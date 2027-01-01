@@ -99,7 +99,59 @@ impl Sha256 {
                 return;
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sha")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+                && std::arch::is_x86_feature_detected!("ssse3")
+            {
+                // SAFETY: the CPU has the SHA extensions, as just checked.
+                unsafe { Self::compress_x86_sha(state, block) };
+                return;
+            }
+        }
         Self::compress_scalar(state, block);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    unsafe fn compress_x86_sha(state: &mut [u32; 8], block: &[u8; 64]) {
+        use core::arch::x86_64::{
+            __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_loadu_si128,
+            _mm_set_epi64x, _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32,
+            _mm_shuffle_epi32, _mm_shuffle_epi8, _mm_storeu_si128,
+        };
+        // The instructions keep the state as (a, b, e, f) and (c, d, g, h), `a` in the highest word.
+        let state_ptr = state.as_mut_ptr() as *mut __m128i;
+        let cdab = _mm_shuffle_epi32(_mm_loadu_si128(state_ptr), 0xB1);
+        let efgh = _mm_shuffle_epi32(_mm_loadu_si128(state_ptr.add(1)), 0x1B);
+        let start_abef = _mm_alignr_epi8(cdab, efgh, 8);
+        let start_cdgh = _mm_blend_epi16(efgh, cdab, 0xF0);
+        let (mut abef, mut cdgh) = (start_abef, start_cdgh);
+
+        let big_endian = _mm_set_epi64x(0x0c0d0e0f_08090a0b, 0x04050607_00010203);
+        let words = block.as_ptr() as *const __m128i;
+        // The last 16 words of the message schedule.
+        let mut w = [0, 1, 2, 3].map(|i| _mm_shuffle_epi8(_mm_loadu_si128(words.add(i)), big_endian));
+        let k = SHA256_K.as_ptr() as *const __m128i;
+        for i in 0..16 {
+            let now = w[i % 4];
+            let wk = _mm_add_epi32(now, _mm_loadu_si128(k.add(i)));
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0x0E));
+            if i < 12 {
+                let (w1, w2, w3) = (w[(i + 1) % 4], w[(i + 2) % 4], w[(i + 3) % 4]);
+                let t = _mm_add_epi32(_mm_sha256msg1_epu32(now, w1), _mm_alignr_epi8(w3, w2, 4));
+                w[i % 4] = _mm_sha256msg2_epu32(t, w3);
+            }
+        }
+        abef = _mm_add_epi32(abef, start_abef);
+        cdgh = _mm_add_epi32(cdgh, start_cdgh);
+
+        let feba = _mm_shuffle_epi32(abef, 0x1B);
+        let dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+        _mm_storeu_si128(state_ptr, _mm_blend_epi16(feba, dchg, 0xF0));
+        _mm_storeu_si128(state_ptr.add(1), _mm_alignr_epi8(dchg, feba, 8));
     }
 
     #[cfg(target_arch = "aarch64")]
