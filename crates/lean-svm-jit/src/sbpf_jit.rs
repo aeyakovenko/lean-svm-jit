@@ -1321,6 +1321,8 @@ struct FastEmitter {
     rce_span2: u32,
     rce_rdx_bias: i32,
     rce_needs_write2: bool,
+    /// The first instruction of the window (`usize::MAX`: none).
+    rce_start_pc: usize,
     rce_end_pc: usize,
     rce_block_limit: usize,
     rce_has_bypass: bool,
@@ -1593,6 +1595,7 @@ impl FastEmitter {
             rce_span2: 0,
             rce_rdx_bias: 0,
             rce_needs_write2: false,
+            rce_start_pc: usize::MAX,
             rce_end_pc: 0,
             rce_block_limit: 0,
             rce_has_bypass: false,
@@ -1724,6 +1727,7 @@ impl FastEmitter {
             rce_span2: 0,
             rce_rdx_bias: 0,
             rce_needs_write2: false,
+            rce_start_pc: usize::MAX,
             rce_end_pc: 0,
             rce_block_limit: 0,
             rce_has_bypass: false,
@@ -1855,6 +1859,7 @@ impl FastEmitter {
             rce_span2: 0,
             rce_rdx_bias: 0,
             rce_needs_write2: false,
+            rce_start_pc: usize::MAX,
             rce_end_pc: 0,
             rce_block_limit: 0,
             rce_has_bypass: false,
@@ -2004,6 +2009,7 @@ impl FastEmitter {
         self.rce_span2 = 0;
         self.rce_rdx_bias = 0;
         self.rce_needs_write2 = false;
+        self.rce_start_pc = usize::MAX;
         self.rce_end_pc = 0;
         self.rce_block_limit = 0;
         self.rce_has_bypass = false;
@@ -2849,6 +2855,41 @@ impl FastEmitter {
         }
     }
 
+    /// What is known of `src` is known of `dst`, which holds the same value (`dst != src`, both below 10).
+    #[inline(always)]
+    fn copy_facts(&mut self, dst: u8, src: u8) {
+        let (d, s) = (dst as usize, src as usize);
+        self.stack_reg_off[d] = self.stack_reg_off[s];
+        self.const_reg_val[d] = self.const_reg_val[s];
+        self.vn_mov(dst, src);
+        if self.rce_base_reg != 0xFF {
+            self.rce_alias0[d] = self.rce_alias0[s];
+            self.rce_alias1[d] = self.rce_alias1[s];
+        }
+    }
+
+    /// A store to `[off, off + bytes)` of the frame inside a window: the value that the check before
+    /// the window has seen there is gone.
+    #[inline(always)]
+    fn rce_forget_stack(&mut self, off: i32, bytes: i32) {
+        for o in &mut self.rce_dirty_offs[..self.rce_dirty_len as usize] {
+            if *o < off.saturating_add(bytes) && off < o.saturating_add(8) {
+                *o = i32::MIN;
+            }
+        }
+    }
+
+    /// Whether the check before the window covers an access of `bytes` at `base + off` by its first base.
+    #[inline(always)]
+    fn rce0_covers(&self, base: u8, off: i16, bytes: u64) -> bool {
+        let alias = self.rce_alias0[base as usize];
+        if alias == STACK_OFF_UNKNOWN {
+            return false;
+        }
+        let at = off as i64 + alias as i64 - self.rce_min_off as i64 + self.rce_rax_bias as i64;
+        at >= 0 && at + bytes as i64 <= self.rce_span as i64
+    }
+
     #[inline(always)]
     fn vn_add_imm(&mut self, dst: u8, src: u8, disp: i32) {
         if (dst as usize) < 10 {
@@ -2880,6 +2921,16 @@ impl FastEmitter {
     #[inline(always)]
     fn vn_sync_rce_alias(&mut self, dst: u8) {
         if self.rce_base_reg != 0xFF && (dst as usize) < 10 {
+            let (id, off) = self.vn_reg[dst as usize];
+            for (base, alias) in [(self.rce_v0, &mut self.rce_alias0), (self.rce_v1, &mut self.rce_alias1)] {
+                if base.0 != VN_NONE && id == base.0 {
+                    if let Some(d) = off.checked_sub(base.1) {
+                        if (RCE_ALIAS_MIN..=RCE_ALIAS_MAX).contains(&d) {
+                            alias[dst as usize] = d;
+                        }
+                    }
+                }
+            }
             let (sa, sb, sd) = self.vn_sum[dst as usize];
             if sa != VN_NONE {
                 if self.rce_sum0.0 != VN_NONE && sa == self.rce_sum0.0 && sb == self.rce_sum0.1 {
@@ -8582,6 +8633,35 @@ fn static_stack_rbp_off(
     }
 }
 
+/// What a window knows of `dst` after the load of the 8 bytes at `rbp_off` of the frame: the rule of
+/// `find_rce_window`.
+#[inline(always)]
+fn rce_reload_alias(e: &mut FastEmitter, dst: u8, rbp_off: i32) {
+    e.rce_alias0[dst as usize] = STACK_OFF_UNKNOWN;
+    e.rce_alias1[dst as usize] = STACK_OFF_UNKNOWN;
+    if rbp_off < e.rce_stack_alias_min || rbp_off + 8 > e.rce_stack_alias_max {
+        return;
+    }
+    let Some((vid, voff, dirty)) = vn_stack_lookup_arr(&e.vn_stack, rbp_off) else {
+        return;
+    };
+    if dirty && !e.rce_dirty_offs[..e.rce_dirty_len as usize].contains(&rbp_off) {
+        return;
+    }
+    let from = |(id, off): (u16, i32)| {
+        voff.checked_sub(off)
+            .filter(|d| vid == id && (RCE_ALIAS_MIN..=RCE_ALIAS_MAX).contains(d))
+    };
+    if let Some(d) = from(e.rce_v0) {
+        e.rce_alias0[dst as usize] = d;
+    } else if let Some(d) = from(e.rce_v1).filter(|_| e.rce_base_reg2 != 0xFF) {
+        e.rce_alias1[dst as usize] = d;
+    } else {
+        return;
+    }
+    e.vn_reg[dst as usize] = (vid, voff);
+}
+
 fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth, dst: u8, src: u8, off: i16) {
     let xd = map_reg(dst);
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
@@ -8598,18 +8678,26 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
             && (e.rce_base_reg != 0xFF || e.saw_internal_branch)
         {
             if let Some(cached_reg) = e.svc_lookup(rbp_off) {
+                if e.rce_base_reg == 0xFF {
+                    if cached_reg != dst {
+                        unsafe { e.fast_mov64_rr(xd, map_reg(cached_reg)); }
+                        e.copy_facts(dst, cached_reg);
+                    }
+                } else {
+                    // The scan of the window does not know that a register holds this slot. What
+                    // is known of `dst` must be what a load from the slot gives.
+                    let val = e.const_reg_val[cached_reg as usize];
+                    if cached_reg != dst {
+                        unsafe { e.fast_mov64_rr(xd, map_reg(cached_reg)); }
+                    }
+                    e.vn_kill(dst);
+                    e.stack_reg_off[dst as usize] = STACK_OFF_UNKNOWN;
+                    e.const_reg_val[dst as usize] = val;
+                    e.svc_set(rbp_off, dst);
+                    rce_reload_alias(e, dst, rbp_off);
+                }
                 if cached_reg == dst {
                     return;
-                }
-                unsafe {
-                    e.fast_mov64_rr(xd, map_reg(cached_reg));
-                }
-                e.stack_reg_off[dst as usize] = e.stack_reg_off[cached_reg as usize];
-                e.const_reg_val[dst as usize] = e.const_reg_val[cached_reg as usize];
-                e.vn_mov(dst, cached_reg);
-                if e.rce_base_reg != 0xFF {
-                    e.rce_alias0[dst as usize] = e.rce_alias0[cached_reg as usize];
-                    e.rce_alias1[dst as usize] = e.rce_alias1[cached_reg as usize];
                 }
                 if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == dst) {
                     e.last_mem_rax = None;
@@ -8640,32 +8728,11 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
                 e.svc_set(rbp_off, dst);
             }
             if e.rce_base_reg != 0xFF {
-                e.rce_alias0[dst as usize] = STACK_OFF_UNKNOWN;
-                e.rce_alias1[dst as usize] = STACK_OFF_UNKNOWN;
-                if w == MemWidth::B8
-                    && e.rce_stack_alias_min < e.rce_stack_alias_max
-                    && rbp_off >= e.rce_stack_alias_min
-                    && rbp_off + 8 <= e.rce_stack_alias_max
-                {
-                    if let Some((vid, voff, dirty)) = vn_stack_lookup_arr(&e.vn_stack, rbp_off) {
-                        if !dirty || e.rce_dirty_offs[..e.rce_dirty_len as usize].contains(&rbp_off) {
-                            if vid == e.rce_v0.0 {
-                                if let Some(d) = voff.checked_sub(e.rce_v0.1) {
-                                    if (-32768..=32767).contains(&d) {
-                                        e.vn_reg[dst as usize] = (vid, voff);
-                                        e.rce_alias0[dst as usize] = d;
-                                    }
-                                }
-                            } else if e.rce_base_reg2 != 0xFF && vid == e.rce_v1.0 {
-                                if let Some(d) = voff.checked_sub(e.rce_v1.1) {
-                                    if (-32768..=32767).contains(&d) {
-                                        e.vn_reg[dst as usize] = (vid, voff);
-                                        e.rce_alias1[dst as usize] = d;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if w == MemWidth::B8 {
+                    rce_reload_alias(e, dst, rbp_off);
+                } else {
+                    e.rce_alias0[dst as usize] = STACK_OFF_UNKNOWN;
+                    e.rce_alias1[dst as usize] = STACK_OFF_UNKNOWN;
                 }
             } else if e.loop_fast_streams == 0 && w == MemWidth::B8 {
                 if let Some((vid, voff, false)) = vn_stack_lookup_arr(&e.vn_stack, rbp_off) {
@@ -8755,6 +8822,10 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         }
         return;
     }
+    assert!(
+        e.rce_base_reg == 0xFF,
+        "the window at pc {pc} has an access that its check does not cover"
+    );
     if let Some((cb, co, cw, _)) = e.last_mem_rax {
         if cb == src && co == off && (w.bytes() as u8) <= cw {
             unsafe {
@@ -8830,10 +8901,12 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         if e.loop_fast_streams == 0 {
             if w == MemWidth::B8 && (src as usize) < 10 {
                 let (vid, voff) = e.vn_reg[src as usize];
+                e.rce_forget_stack(rbp_off, 8);
                 vn_stack_store_arr(&mut e.vn_stack, rbp_off, vid, voff);
                 e.svc_set(rbp_off, src);
             } else {
-                vn_stack_invalidate_arr(&mut e.vn_stack, rbp_off, w.bytes() as i32);
+                e.rce_forget_stack(rbp_off, w.bytes() as i32);
+            vn_stack_invalidate_arr(&mut e.vn_stack, rbp_off, w.bytes() as i32);
                 e.svc_kill_overlap(rbp_off, w.bytes() as i32);
             }
         }
@@ -8853,7 +8926,9 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
             e.fast_store_rax(w, map_reg(src), disp);
         }
         e.svc_reset();
-        if e.rce_stack_alias_min >= e.rce_stack_alias_max {
+        // `find_rce_window` leaves the frame as it was at the store that opens the window: the check
+        // before the window has shown that it does not touch the slots that are read again.
+        if pc != e.rce_start_pc {
             e.vn_stack_mark_dirty();
         }
         return;
@@ -8872,7 +8947,9 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
             e.fast_store_rdx(w, map_reg(src), disp);
         }
         e.svc_reset();
-        if e.rce_stack_alias_min >= e.rce_stack_alias_max {
+        // `find_rce_window` leaves the frame as it was at the store that opens the window: the check
+        // before the window has shown that it does not touch the slots that are read again.
+        if pc != e.rce_start_pc {
             e.vn_stack_mark_dirty();
         }
         return;
@@ -8886,6 +8963,10 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         }
         return;
     }
+    assert!(
+        e.rce_base_reg == 0xFF,
+        "the window at pc {pc} has an access that its check does not cover"
+    );
     if let Some((cb, co, cw, cwritable)) = e.last_mem_rax {
         if cb == dst && co == off && (w.bytes() as u8) <= cw && cwritable {
             if src == 10 && host_r10 {
@@ -8977,6 +9058,7 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
             }
         }
         if e.loop_fast_streams == 0 {
+            e.rce_forget_stack(rbp_off, w.bytes() as i32);
             vn_stack_invalidate_arr(&mut e.vn_stack, rbp_off, w.bytes() as i32);
             e.svc_kill_overlap(rbp_off, w.bytes() as i32);
         }
@@ -9000,7 +9082,9 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
             }
         }
         e.svc_reset();
-        if e.rce_stack_alias_min >= e.rce_stack_alias_max {
+        // `find_rce_window` leaves the frame as it was at the store that opens the window: the check
+        // before the window has shown that it does not touch the slots that are read again.
+        if pc != e.rce_start_pc {
             e.vn_stack_mark_dirty();
         }
         return;
@@ -9023,7 +9107,9 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
             }
         }
         e.svc_reset();
-        if e.rce_stack_alias_min >= e.rce_stack_alias_max {
+        // `find_rce_window` leaves the frame as it was at the store that opens the window: the check
+        // before the window has shown that it does not touch the slots that are read again.
+        if pc != e.rce_start_pc {
             e.vn_stack_mark_dirty();
         }
         return;
@@ -9041,6 +9127,10 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
         }
         return;
     }
+    assert!(
+        e.rce_base_reg == 0xFF,
+        "the window at pc {pc} has an access that its check does not cover"
+    );
     if let Some((cb, co, cw, cwritable)) = e.last_mem_rax {
         if cb == dst && co == off && (w.bytes() as u8) <= cw && cwritable {
             unsafe {
@@ -10826,6 +10916,9 @@ fn emit_sbpf_insn(
                     || (e.const_reg_val[dst as usize].is_some()
                         && e.const_reg_val[dst as usize] == e.const_reg_val[src as usize]))
             {
+                // Both hold the same value, so what is known of `src` holds for `dst` too. The scan
+                // of a window takes it over at every `mov`.
+                e.copy_facts(dst, src);
                 e.zf_reg = prev_zf;
                 return (1, false);
             }
@@ -11203,6 +11296,7 @@ fn emit_sbpf_insn(
                                 rce_step_alias_add(e.rce_alias0[dst as usize], imm_s);
                             e.rce_alias1[dst as usize] =
                                 rce_step_alias_add(e.rce_alias1[dst as usize], imm_s);
+                            e.vn_sync_rce_alias(dst);
                         }
                     }
                 }
@@ -11249,6 +11343,7 @@ fn emit_sbpf_insn(
                                 rce_step_alias_sub(e.rce_alias0[dst as usize], imm_s);
                             e.rce_alias1[dst as usize] =
                                 rce_step_alias_sub(e.rce_alias1[dst as usize], imm_s);
+                            e.vn_sync_rce_alias(dst);
                         }
                     }
                 }
@@ -13204,7 +13299,7 @@ fn is_dead_rce_addr_def(
                 && (mo as i32) >= -frame_sz
                 && (mo as i32).checked_add(w.bytes() as i32).is_some_and(|en| en <= 0);
             let safe_rce = in_rce
-                && (br == d
+                && ((br == d && e.rce0_covers(d, mo, w.bytes()))
                     || br == e.rce_base_reg
                     || br == e.rce_base_reg2
                     || !e.rce_has_bypass);
@@ -14017,6 +14112,7 @@ fn try_emit_lea_fusion(
             e.rce_alias1[d as usize] = rce_step_alias_add(e.rce_alias1[a as usize], disp);
         }
         e.vn_add_imm(d, a, disp);
+        e.vn_sync_rce_alias(d);
         if !is_dead_rce_addr_def(cfg, text, cur + 2, end_limit, max_remaining - 2, d, e) {
             e.reserve_hot(12);
             unsafe {
@@ -14298,6 +14394,10 @@ fn find_rce_window(
     e: &FastEmitter,
 ) -> Option<RceWindow> {
     if max_remaining < 2 || start_pc + 2 > end_limit {
+        return None;
+    }
+    // From 0xFFFE on, all new values of a block get the same number: too few are left for a window.
+    if e.vn_next > 0xF000 {
         return None;
     }
     let ver = cfg.version;
@@ -14733,6 +14833,16 @@ fn find_rce_window(
                 && bypass_cnt == 0
                 && (written_mask & (1u16 << br)) == 0
             {
+                // Two bases that differ by a known distance (too far for one span) end the window:
+                // a register between them would belong to both.
+                if br < 10
+                    && ((v0_id != VN_NONE && vn_reg[br as usize].0 == v0_id)
+                        || (sum0.0 != VN_NONE
+                            && vn_sum[br as usize].0 == sum0.0
+                            && vn_sum[br as usize].1 == sum0.1))
+                {
+                    break;
+                }
                 // First access to a second unmodified base register: snapshot 1-base state!
                 snap_end = last_mem_end;
                 snap_cnt0 = cnt0;
@@ -14909,7 +15019,7 @@ fn find_rce_window(
                 alias0[dst as usize] = rce_step_alias_sub(alias0[dst as usize], imm_s);
                 alias1[dst as usize] = rce_step_alias_sub(alias1[dst as usize], imm_s);
                 let (vid, vo) = vn_reg[dst as usize];
-                if let Some(no) = vo.checked_sub(imm_s) {
+                if let Some(no) = imm_s.checked_neg().and_then(|n| vo.checked_add(n)) {
                     vn_reg[dst as usize] = (vid, no);
                 } else {
                     let id = vn_next;
@@ -14918,7 +15028,7 @@ fn find_rce_window(
                 }
                 let (sa, sb, so) = vn_sum[dst as usize];
                 if sa != VN_NONE {
-                    if let Some(ns) = so.checked_sub(imm_s) {
+                    if let Some(ns) = imm_s.checked_neg().and_then(|n| so.checked_add(n)) {
                         vn_sum[dst as usize] = (sa, sb, ns);
                     } else {
                         vn_sum[dst as usize] = (VN_NONE, VN_NONE, 0);
@@ -14933,6 +15043,29 @@ fn find_rce_window(
                 if vn_next < 0xFFFE { vn_next += 1; }
                 vn_reg[dst as usize] = (id, 0);
                 vn_sum[dst as usize] = (VN_NONE, VN_NONE, 0);
+            }
+        }
+        if matches!(opc, 0x07 | 0x17) {
+            // As `vn_sync_rce_alias`: an add can bring the register back into the range of a base.
+            let (id, off) = vn_reg[dst as usize];
+            for (base, alias) in [((v0_id, v0_off), &mut alias0), ((v1_id, v1_off), &mut alias1)] {
+                if base.0 != VN_NONE && id == base.0 {
+                    if let Some(d) = off.checked_sub(base.1) {
+                        if (RCE_ALIAS_MIN..=RCE_ALIAS_MAX).contains(&d) {
+                            alias[dst as usize] = d;
+                        }
+                    }
+                }
+            }
+            let (sa, sb, so) = vn_sum[dst as usize];
+            for (sum, alias) in [(sum0, &mut alias0), (sum1, &mut alias1)] {
+                if sa != VN_NONE && sa == sum.0 && sb == sum.1 {
+                    if let Some(d) = so.checked_sub(sum.2) {
+                        if (RCE_ALIAS_MIN..=RCE_ALIAS_MAX).contains(&d) {
+                            alias[dst as usize] = d;
+                        }
+                    }
+                }
             }
         }
         non_mem_gap += 1;
@@ -15303,6 +15436,14 @@ fn try_emit_mem_rmw_fusion(
             if !e.rcx_is_host_r10 {
                 return false;
             }
+            // A slot with a pointer of the window: the scan follows the pointer through the add and
+            // back into the slot, so the instructions are emitted one by one.
+            if e.rce_base_reg != 0xFF
+                && vn_stack_lookup_arr(&e.vn_stack, s_off)
+                    .is_some_and(|(vid, _, _)| vid == e.rce_v0.0 || vid == e.rce_v1.0)
+            {
+                return false;
+            }
             (Reg::Rcx, s_off + HOST_R10_DISP_BIAS, Some(s_off))
         } else if rce_w0
             && e.rce_base_reg != 0xFF
@@ -15355,6 +15496,7 @@ fn try_emit_mem_rmw_fusion(
         e.last_mem_rax = None;
     }
     if let Some(s_off) = stack_unbiased_off {
+        e.rce_forget_stack(s_off, 8);
         vn_stack_invalidate_arr(&mut e.vn_stack, s_off, 8);
         e.svc_kill_overlap(s_off, 8);
     } else {
@@ -15544,9 +15686,17 @@ fn try_emit_jlt_sub_fusion(
     e.saw_internal_branch = true;
     e.zf_reg = Some((target_rd, true));
     e.const_reg_val[target_rd as usize] = None;
-    e.stack_reg_off[target_rd as usize] = STACK_OFF_UNKNOWN;
-    e.vn_kill(target_rd);
-    e.svc_kill_reg(target_rd);
+    if sub_src_reg == 0xFF {
+        e.stack_reg_off[target_rd as usize] = match e.stack_reg_off[target_rd as usize] {
+            STACK_OFF_UNKNOWN => STACK_OFF_UNKNOWN,
+            o => o.checked_sub(sub_k).unwrap_or(STACK_OFF_UNKNOWN),
+        };
+        e.vn_add_imm(target_rd, target_rd, -sub_k);
+        e.vn_sync_rce_alias(target_rd);
+    } else {
+        e.stack_reg_off[target_rd as usize] = STACK_OFF_UNKNOWN;
+        e.vn_kill(target_rd);
+    }
     if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == target_rd) {
         e.last_mem_rax = None;
     }
@@ -17184,6 +17334,7 @@ fn emit_block_body(
                 e.rce_span2 = const_span2_val;
                 e.rce_rdx_bias = rdx_bias;
                 e.rce_needs_write2 = win.needs_write2;
+                e.rce_start_pc = cur;
                 e.rce_end_pc = win.end_pc_excl;
                 e.rce_block_limit = limit;
                 e.rce_has_bypass = win.has_bypass;
@@ -17628,14 +17779,15 @@ fn emit_block_body(
                         if let Some((is_ld, _, br, ld_dst, mo, w)) =
                             decode_mem_meta(cfg.version, opc, dst, src, o16)
                         {
-                            let is_rce0 = (br as usize) < 11
-                                && e.rce_alias0[br as usize] != STACK_OFF_UNKNOWN;
+                            let is_rce0 = (br as usize) < 11 && e.rce0_covers(br, mo, w.bytes());
                             let is_sstack = static_stack_rbp_off(cfg, e, br, mo, w).is_some();
                             if !is_rce0 && !is_sstack {
                                 // Bypassed single-access non-base memory op (e.g. Borsh cursor deref):
                                 // spill RCE host pointer `Rax` across `LBL_MEM_*`!
                                 let saved_rce_base = e.rce_base_reg;
                                 e.rce_base_reg = 0xFF;
+                                let saved_alias = e.rce_alias0[br as usize];
+                                e.rce_alias0[br as usize] = STACK_OFF_UNKNOWN;
                                 let before = e.hot.len() as u32;
                                 e.emit_hot(X64Insn::PushReg(Reg::Rax));
                                 let (slots, _) = emit_sbpf_insn(
@@ -17652,6 +17804,7 @@ fn emit_block_body(
                                 e.emit_hot(X64Insn::PopReg(Reg::Rax));
                                 let after = e.hot.len() as u32;
                                 e.rce_base_reg = saved_rce_base;
+                                e.rce_alias0[br as usize] = saved_alias;
                                 if is_ld && (ld_dst as usize) < 10 {
                                     e.rce_alias0[ld_dst as usize] = STACK_OFF_UNKNOWN;
                                 }
@@ -17691,6 +17844,7 @@ fn emit_block_body(
                 e.rce_span2 = 0;
                 e.rce_rdx_bias = 0;
                 e.rce_needs_write2 = false;
+                e.rce_start_pc = usize::MAX;
                 e.rce_end_pc = 0;
                 e.rce_block_limit = 0;
                 e.rce_has_bypass = false;
