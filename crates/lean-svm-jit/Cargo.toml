@@ -30,6 +30,7 @@ solana-transaction = { version = "4", optional = true }
 
 [dev-dependencies]
 litesvm = "0.18.2"
+solana-bn254 = "3.2.1"
 solana-keypair = "3"
 agave-feature-set = "4.3"
 ed25519-dalek = { version = "2", features = ["digest", "hazmat"] }

@@ -1398,6 +1398,7 @@ dependencies = [
  "litesvm",
  "solana-account",
  "solana-address 2.7.0",
+ "solana-bn254",
  "solana-clock 3.2.1",
  "solana-instruction 3.5.1",
  "solana-keypair",
