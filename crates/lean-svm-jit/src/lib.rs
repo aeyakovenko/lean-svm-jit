@@ -31,6 +31,7 @@ pub mod elf_so;
 pub mod jit;
 pub mod memory;
 pub mod opt_jit;
+mod program_file;
 pub mod runtime;
 pub mod runtime_validator;
 pub mod sbpf;

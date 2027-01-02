@@ -746,6 +746,23 @@ impl SerializedInput {
         self.regions.as_ref().map_or(0, |map| map.stack_lent as usize)
     }
 
+    /// Before a CPI, clears what the passed accounts had behind the length that the program gives them now. Until then
+    /// it can still make them longer again and find the old bytes, after the call only zeros.
+    pub(crate) fn clear_cut_data(&mut self, accounts: &[InvokeAccount], passed: &[[u8; 32]]) {
+        let Some(map) = &self.regions else { return };
+        for meta in self.metas.iter().filter(|m| m.duplicate_of.is_none()) {
+            if !passed.contains(&accounts[meta.original_index].key) {
+                continue;
+            }
+            let Some(i) = map.find(MM_INPUT_START + meta.data_off as u64) else { continue };
+            let header = &self.buffer[meta.data_len_off..meta.data_len_off + 8];
+            let (len, had) = (u64::from_le_bytes(header.try_into().unwrap()), map.regions[i].len);
+            if map.regions[i].writable && len < had {
+                self.buffer[meta.data_off + len as usize..meta.data_off + had as usize].fill(0);
+            }
+        }
+    }
+
     /// After a CPI, brings the regions of the passed accounts in line with what the callee left.
     /// Returns the region that is current from now on, if the input is split.
     pub(crate) fn refresh_regions(
