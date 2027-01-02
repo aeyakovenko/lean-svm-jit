@@ -92,6 +92,9 @@ jobs:
           #print axioms LeanSvmJit.DosAndTlbProofs.jit_strict_wx_state_machine
           #print axioms LeanSvmJit.DosAndTlbProofs.jit_cfi_callx_and_ret_no_rop
           #print axioms LeanSvmJit.DosAndTlbProofs.jit_cache_and_tlb_oblivious_determinism
+          #print axioms LeanSvmJit.LazyArenaFlag.no_code_from_before_a_reset
+          #print axioms LeanSvmJit.LazyArenaFlag.nobody_else_while_alone
+          #print axioms LeanSvmJit.LazyArenaFlag.without_the_flag_old_code_runs
           #print axioms LeanSvmJit.AdversarialProofs.zeroSlotPcs_wipes_all
           #print axioms LeanSvmJit.AdversarialProofs.jit_cache_no_escape_cross_program_and_upgrade
           #print axioms LeanSvmJit.AdversarialProofs.jit_no_rce_spray_or_host_escape_both_modes
