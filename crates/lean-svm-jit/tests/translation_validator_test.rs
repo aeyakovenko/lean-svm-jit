@@ -2129,3 +2129,69 @@ fn strict_mode_fail_closed_and_div_polarity_guards() {
     assert_eq!(err_reg.code, "ERR_DIVMOD", "got {err_reg}");
     println!("[runtime-val div polarity + wrong-reg guards verified]");
 }
+
+/// Whether strict mode accepts the code of `compiled` for the program `claimed`.
+fn strict_accepts(compiled: &[[u8; 8]], claimed: &[[u8; 8]]) -> bool {
+    let hex = |text: &[u8]| text.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let text = assemble(compiled);
+    let program = SbpfCompiledProgram::compile_with_mode(cfg_for(Version::V0), &text, 0, false, &|_| false, &|_| None).unwrap();
+    let artifact = program.export_validation_artifact(&text).unwrap();
+    assert!(artifact.contains(&hex(&text)));
+    let mut child = Command::new(find_validator_bin())
+        .args(["--strict", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn --strict");
+    let given = artifact.replace(&hex(&text), &hex(&assemble(claimed)));
+    child.stdin.take().unwrap().write_all(given.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    println!("{claimed:x?}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    out.status.success()
+}
+
+/// Strict mode is given the code of a program that does nothing, as if it came from one that does something before the
+/// same ending. That the ending matches must not be enough.
+#[test]
+fn strict_mode_refuses_a_block_with_a_part_missing() {
+    let nothing = insn(0xbf, 1, 1, 0, 0); // mov64 r1, r1: no code comes from it
+    let exit = insn(0x95, 0, 0, 0, 0);
+    for ending in [vec![exit], vec![insn(0x1d, 3, 0, -2, 0), exit], vec![insn(0x55, 4, 0, -2, 5), exit]] {
+        let program = |first| [&[first][..], &ending].concat();
+        assert!(strict_accepts(&program(nothing), &program(nothing)));
+        for (what, first) in [
+            ("a store of a register", insn(0x7b, 1, 2, 0, 0)),
+            ("a store of a number", insn(0x7a, 1, 0, 0, 7)),
+            ("a store to the stack", insn(0x7b, 10, 2, -8, 0)),
+            ("a load", insn(0x79, 3, 1, 0, 0)),
+            ("a division", insn(0x37, 3, 0, 0, 7)),
+            ("an addition", insn(0x07, 3, 0, 0, 7)),
+        ] {
+            assert!(!strict_accepts(&program(nothing), &program(first)), "{what} is missing, and strict mode accepts the code");
+        }
+    }
+}
+
+/// The same with code that does a little different thing: another address, another register, another place to go.
+#[test]
+fn strict_mode_refuses_code_for_another_address_register_or_target() {
+    let exit = insn(0x95, 0, 0, 0, 0);
+    let add = insn(0x07, 1, 0, 0, 1);
+    let cases = [
+        (vec![insn(0x79, 3, 1, 8, 0), exit], vec![insn(0x79, 3, 1, 16, 0), insn(0x79, 3, 2, 8, 0), insn(0x79, 4, 1, 8, 0), insn(0x61, 3, 1, 8, 0)]),
+        (vec![insn(0x7b, 1, 3, 8, 0), exit], vec![insn(0x7b, 1, 3, 0, 0), insn(0x7b, 2, 3, 8, 0), insn(0x7b, 1, 4, 8, 0), insn(0x63, 1, 3, 8, 0)]),
+        (vec![insn(0x7a, 1, 0, 8, 7), exit], vec![insn(0x7a, 1, 0, 9, 7), insn(0x7a, 2, 0, 8, 7), insn(0x7a, 1, 0, 8, 6)]),
+        (vec![insn(0x55, 3, 0, -1, 5), exit], vec![insn(0x55, 0, 0, -1, 5), insn(0x55, 4, 0, -1, 5), insn(0x55, 3, 0, -1, 6), insn(0x15, 3, 0, -1, 5), insn(0x55, 3, 0, -2, 5)]),
+        (vec![insn(0x5d, 3, 4, -1, 0), exit], vec![insn(0x5d, 0, 4, -1, 0), insn(0x5d, 3, 5, -1, 0), insn(0xad, 3, 4, -1, 0)]),
+    ];
+    for (program, others) in cases {
+        let program = [&[add][..], &program].concat();
+        assert!(strict_accepts(&program, &program), "{program:x?}");
+        for other in others {
+            let mut claimed = program.clone();
+            claimed[1] = other;
+            assert!(!strict_accepts(&program, &claimed), "{program:x?} is accepted for {claimed:x?}");
+        }
+    }
+}

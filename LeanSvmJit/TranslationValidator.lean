@@ -33,6 +33,7 @@
        block (catches P0 Bug #5!) and reports exact verified block coverage %.
 -/
 
+import Std.Data.HashSet
 import LeanSvmJit.Sbpf
 import LeanSvmJit.SbpfSem
 import LeanSvmJit.X64
@@ -79,6 +80,13 @@ def sbpfRegToX64 : Nat → Option X64.Reg
   | 8 => some .r13
   | 9 => some .r14
   | _ => none
+
+/-- The checks of branches use the same registers as those of bodies. They once did not. -/
+theorem sbpfRegToX64_eq_guestRegToX64 : sbpfRegToX64 = Tier1MemBranchProofs.guestRegToX64 := by
+  funext i
+  match i with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => rfl
+  | _ + 10 => rfl
 
 theorem sbpfRegToX64_lt_ten {i : Nat} {r : X64.Reg} (h : sbpfRegToX64 i = some r) : i < 10 := by
   match i with
@@ -2729,6 +2737,40 @@ private def checkTier1JccTerminator (blkIdx bo sp blkEnd : Nat)
     throw s!"ERR_TIER1_BRANCH: block[{blkIdx}] bo={bo} sp={sp} off={jOff} jcc condition mismatch: emitted {repr emittedCond}, expected {repr expectedCond} (sbpf={repr cond}, inverted={inverted})"
   return false
 
+/-- Whether `insn` puts the address that a load or store asks a `LBL_MEM_*` helper for, `base + off`, into `rax`. -/
+private def isMemAddr (base : Sbpf.Reg) (off : Int16) (insn : ProdInsn) : Bool :=
+  match sbpfRegToX64 base.toNat, insn with
+  | some xb, .movRR64 .rax b => b == xb && off == 0
+  | some xb, .leaDisp64 .rax b d => b == xb && d.toInt == off.toInt
+  | _, _ => false
+
+/-- Whether a block that ends in a conditional jump compares what sBPF compares and goes where sBPF goes, both ways.
+    `startsAt pc off`: the code of `pc` starts at `off`. Flags left by the instruction before, without a compare of
+    their own, are not accepted: nothing checks that they are the right ones. -/
+private def jccEndMatches (lastSbpf : Sbpf.Insn) (takenPc? : Option Nat) (nextPc blkEnd bodyStart : Nat)
+    (decArr : Array DecItem) (startsAt : Nat → Nat → Bool) : Bool := Id.run do
+  let some taken := takenPc? | return false
+  let (is32, cond, dst, rhs?, imm) ← match lastSbpf with
+    | .jcc64Imm c d _ imm => pure (false, c, d, none, imm)
+    | .jcc64Reg c d s _   => pure (false, c, d, some s, 0)
+    | .jcc32Imm c d _ imm => pure (true,  c, d, none, imm)
+    | .jcc32Reg c d s _   => pure (true,  c, d, some s, 0)
+    | _ => return false
+  let goal (off len : Nat) (rel : Int32) : Nat := ((off + len : Int) + rel.toInt).toNat
+  let n := decArr.size
+  let (j, elseOff) := match decArr[n - 1]! with
+    | (off, .jmpRel32 rel, len) => (n - 1, goal off len rel)
+    | _ => (n, blkEnd)
+  if j < 2 then return false
+  let (jOff, .jccRel32 emitted rel, jLen) := decArr[j - 1]! | return false
+  let (cOff, cmp, _) := decArr[j - 2]!
+  if cOff < bodyStart || !isFlagOnlyCmp cmp then return false
+  let jumpOff := goal jOff jLen rel
+  return (startsAt taken jumpOff && startsAt nextPc elseOff &&
+      validateJccSequence is32 cond dst rhs? imm [cmp] emitted false false) ||
+    (startsAt nextPc jumpOff && startsAt taken elseOff &&
+      validateJccSequence is32 cond dst rhs? imm [cmp] emitted true false)
+
 /-- **Tier 1 Symbolic ALU + Div/Mod + Extended ALU + Memory + Branch/Call/Syscall/Exit Block Validator:**
     Symbolically validates hot blocks containing `ldx`/`stx`/`stImm` (stack-fast `r10`-relative,
     `last_mem_rax` cached, and direct-mapped `LBL_MEM_*`) + ALU/LDDW/LEA + Div/Mod (`#DE`-guarded
@@ -2736,12 +2778,10 @@ private def checkTier1JccTerminator (blkIdx bo sp blkEnd : Nat)
     optional trailing `JA`/`EXIT`/`Jcc`/`CALL_IMM`/`SYSCALL`/`CALL_REG`. Enforces strict
     untouched-guest-register non-clobber AND exact stack-fast offset/width & div/mod guard checks! -/
 private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
-    (h : HelperOffsets) (eh : ExtHelperOffsets) (blkIdx bo sp blkEnd : Nat)
+    (h : HelperOffsets) (eh : ExtHelperOffsets) (blkIdx bo sp : Nat)
     (sbpfArr : Array (Nat × UInt8 × Sbpf.Insn))
-    (expectedFtPc : Nat) (termBranchTgt : Option Nat)
     (callTermOpt : Option (Nat × ValidatedTermKind))
-    (decArr : Array DecItem) (bodyStart : Nat)
-    (sortedBlocks : Array ArtifactBlock) (pcOffsets : Array (Nat × Nat)) : Except String (Bool × Bool × Bool) := do
+    (decArr : Array DecItem) (bodyStart : Nat) : Except String (Bool × Bool × Bool) := do
   let nSb := sbpfArr.size
   if nSb == 0 then return (false, false, false)
   let hasTrailingTerm := isPureTrailingTerm sbpfArr[nSb - 1]!.2.2
@@ -2810,7 +2850,6 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
           let (mOff, mi, _) := decArr[endIdx - 1]!
           if mOff ≥ bodyStart && isScratchRaxLoad mi then endIdx := endIdx - 1
       | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ =>
-        jccOk ← checkTier1JccTerminator blkIdx bo sp blkEnd sbpfArr expectedFtPc termBranchTgt decArr bodyStart sortedBlocks pcOffsets
         match decArr[endIdx - 1]! with
         | (jOff, .jccRel32 _ _, _) =>
           if jOff ≥ bodyStart then
@@ -2906,7 +2945,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
           match cInsn with
           | .callRel32 rel =>
             let tgt : Int := (cOff + cLen : Int) + rel.toInt
-            if h.memHelper false w == 0 || tgt == (h.memHelper false w : Int) then
+            if k == xi + 1 && isMemAddr src off decArr[xi]!.2.1 && tgt == (h.memHelper false w : Int) then
               if k + 1 < endIdx && isExactLoad w xd .rax expDisp decArr[k + 1]!.2.1 then
                 xi := k + 2
                 foundCall := true
@@ -2967,7 +3006,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
           match cInsn with
           | .callRel32 rel =>
             let tgt : Int := (cOff + cLen : Int) + rel.toInt
-            if h.memHelper true w == 0 || tgt == (h.memHelper true w : Int) then
+            if k == xi + 1 && isMemAddr dst off decArr[xi]!.2.1 && tgt == (h.memHelper true w : Int) then
               let mut sk := k + 1
               let mut xs? := if src.toNat == 10 then some X64.Reg.rcx else sbpfRegToX64 src.toNat
               if src.toNat == 10 then
@@ -3010,7 +3049,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
               if aw != w || disp != tot then
                 throw s!"ERR_TIER1_MEM: block[{blkIdx}] bo={bo} sp={sp} off={mOff} stack-fast stImm expected ({repr w}, disp={tot.toInt}), got ({repr aw}, disp={disp.toInt}) ({repr mInsn})"
               else
-                xi := xi + 1
+                ok := false -- the register is not known to hold `imm`
             | _ => ok := false
           else
             ok := false
@@ -3029,7 +3068,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
           match cInsn with
           | .callRel32 rel =>
             let tgt : Int := (cOff + cLen : Int) + rel.toInt
-            if h.memHelper true w == 0 || tgt == (h.memHelper true w : Int) then
+            if k == xi + 1 && isMemAddr dst off decArr[xi]!.2.1 && tgt == (h.memHelper true w : Int) then
               if k + 1 < endIdx && isExactStoreImm w .rax expDisp imm decArr[k + 1]!.2.1 then
                 xi := k + 2
                 foundCall := true
@@ -3451,6 +3490,11 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
 
   let sortedBlocks := art.blocks.qsort (fun a b => a.byteOff < b.byteOff)
   let sortedBlockOffs := sortedBlocks.map (·.byteOff)
+  -- Where the code of an instruction starts. Several instructions can start at one place, and one at several.
+  let starts : Std.HashSet (Nat × Nat) :=
+    art.pcOffsets.foldl (fun set p => if p.2 > 0 then set.insert p else set)
+      (sortedBlocks.foldl (fun set b => set.insert (b.startPc, b.byteOff)) ∅)
+  let startsAt (pc off : Nat) : Bool := starts.contains (pc, off)
 
   let mut entryOffs : Array Nat := Array.emptyWithCapacity (sortedBlocks.size + art.pcOffsets.size)
   for blk in sortedBlocks do
@@ -3516,7 +3560,6 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
           if !validatePureLeafSuperblock art.maxCallDepth ic decArr coldFirst? then
             throw s!"ERR_TIER2_PURE_LEAF: block[{i}] bo={bo} sp={sp} ic={ic} PureLeafSuperblock failed sb_k={plHdr.sbK.toInt} or cold OOC CU restore check (ooc_cold={plHdr.oocColdOff})"
           tier2PureLeafVerified := tier2PureLeafVerified + 1
-          blkSemanticallyVerified := true
         else
           match decodeWrapperCuCost decArr with
           | some wk =>
@@ -3600,7 +3643,6 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
     if hadRce then
       tier2RceBlocks := tier2RceBlocks + 1
       tier2RceVerified := tier2RceVerified + 1
-      blkSemanticallyVerified := true
 
     match sbpfBlockOpt with
     | none => pure ()
@@ -3632,7 +3674,7 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
 
         if let some hdr := cuHdrOpt then
             let bodyStart := bo + hdr.headerLen
-            let branchOk ← checkTier1JccTerminator i bo sp blkEnd sbpfArr expectedFtPc termBranchTgt decArr bodyStart sortedBlocks art.pcOffsets
+            let _ ← checkTier1JccTerminator i bo sp blkEnd sbpfArr expectedFtPc termBranchTgt decArr bodyStart sortedBlocks art.pcOffsets
             let nSbpf := sbpfArr.size
             -- Semantic terminator certification for CALL_IMM / SYSCALL / CALL_REG / EXIT (v3 0x9d)!
             let callTermOpt ←
@@ -3649,6 +3691,20 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
               | .syscall      => syscallVerified := syscallVerified + 1
               | .callReg      => callRegVerified := callRegVerified + 1
               | .exit _       => exitVerified := exitVerified + 1
+            -- How the block ends has to match as well, whatever its body is.
+            let (endOff, endInsn, endLen) := decArr[decArr.size - 1]!
+            let goesOn (pc : Nat) : Bool :=
+              match endInsn with
+              | .jmpRel32 rel => startsAt pc ((endOff + endLen : Int) + rel.toInt).toNat
+              | _ => !isUncondX64Term endInsn && startsAt pc blkEnd
+            let lastSbpf := sbpfArr[nSbpf - 1]!.2.2
+            let endOk : Bool :=
+              match lastSbpf with
+              | .callImm _ | .callSyscall _ | .callReg _ | .exit => callTermOpt.isSome
+              | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ =>
+                jccEndMatches lastSbpf termBranchTgt expectedFtPc blkEnd bodyStart decArr startsAt
+              | .ja _ => termBranchTgt.any goesOn
+              | _ => goesOn expectedFtPc
             let allPure := sbpfArr.all (fun (_, _, insn) => isPureAluSbpfInsn insn)
             let hasPureTrailingTerm :=
               nSbpf ≥ 1 &&
@@ -3720,7 +3776,7 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
                     | _ => pure ()
               if termOk && validatePureAluBlock art.version (Int32.ofInt (ic : Int)) pureSbpfList art.x64Code bo bodyEnd then
                 semanticVerified := semanticVerified + 1
-                blkSemanticallyVerified := true
+                blkSemanticallyVerified := endOk
               else
                 let mut allowedDsts : Array X64.Reg := #[]
                 for si in pureSbpfList do
@@ -3737,20 +3793,14 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
                       let isGuest := (List.range 10).any (fun k => sbpfRegToX64 k == some wr)
                       if isGuest && !allowedDsts.contains wr then
                         throw s!"ERR_SEMANTIC_BLOCK: block[{i}] bo={bo} sp={sp} off={ioff} clobbers untouched guest register {repr wr} ({repr xi})"
-                if termOk && callTermOpt.isSome then
-                  blkSemanticallyVerified := true
             else
-              let (elig, memOk, hadDiv) ← validateTier1MemBlock art.version art.stackFrameSize art.helperOffs eh i bo sp blkEnd sbpfArr expectedFtPc termBranchTgt callTermOpt decArr bodyStart sortedBlocks art.pcOffsets
+              let (elig, memOk, hadDiv) ← validateTier1MemBlock art.version art.stackFrameSize art.helperOffs eh i bo sp sbpfArr callTermOpt decArr bodyStart
               if elig then
                 tier1MemBranchEligible := tier1MemBranchEligible + 1
-                if memOk || branchOk || callTermOpt.isSome then
+                if memOk && endOk then
                   tier1MemBranchVerified := tier1MemBranchVerified + 1
                   if hadDiv then divModVerified := divModVerified + 1
                   blkSemanticallyVerified := true
-              else if branchOk || callTermOpt.isSome then
-                tier1MemBranchEligible := tier1MemBranchEligible + 1
-                tier1MemBranchVerified := tier1MemBranchVerified + 1
-                blkSemanticallyVerified := true
     if blkSemanticallyVerified then
       anyTierVerified := anyTierVerified + 1
     else

@@ -694,12 +694,12 @@ def isExactStoreSib (w : MemWidth) (bias idx xs : X64.Reg) (disp : Int32) : Prod
 
 /-- Helper: map sBPF guest register `0..9` to canonical System V x86-64 register. -/
 def guestRegToX64 : Nat → Option X64.Reg
-  | 0 => some .r11
+  | 0 => some .r8
   | 1 => some .rdi
   | 2 => some .rsi
-  | 3 => some .r8
-  | 4 => some .r9
-  | 5 => some .r10
+  | 3 => some .r9
+  | 4 => some .r10
+  | 5 => some .r11
   | 6 => some .rbx
   | 7 => some .r12
   | 8 => some .r13
