@@ -1742,6 +1742,8 @@ unsafe fn run_syscall(ctx: &mut JitContext, state: &mut SyscallState<'_>) -> u32
             }
         }
 
+        state.ser_input.clear_cut_data(state.caller_accounts, &synced);
+
         // Copy the passed accounts into the runtime, checking the account rules on each and the
         // lamport balance over all of them, before the call.
         if let Err(e) = crate::memory::deserialize_accounts(

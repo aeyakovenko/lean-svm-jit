@@ -528,3 +528,74 @@ fn a_call_makes_an_account_shorter() {
     let count = |name: &str| results.iter().filter(|r| r.contains(name)).count();
     assert_eq!((count("ok"), count("AccountDataTooSmall")), (12, 18), "{results:?}");
 }
+
+/// An account that is cut, passed to a call and made longer again has zeros where it was cut, and its old bytes if it
+/// was not passed.
+#[test]
+fn a_call_clears_what_was_cut_off() {
+    let (payer, cut, other) = (Keypair::new_from_array([3; 32]), key(0), key(1));
+    let lens = [32, 32, 14];
+    let account = || Account { lamports: FUNDS, data: (1..=32).collect(), owner: MINE, ..Default::default() };
+    let metas = vec![AccountMeta::new(cut, false), AccountMeta::new(other, false), AccountMeta::new_readonly(OTHERS, false)];
+    let mut programs = Vec::new();
+    for passed in [0, 1] {
+        for write in [None, Some(24), Some(40), Some(ROOM + 24)] {
+            for len in [0u64, 1, 8, 13, 31, 32, 48] {
+                for told in [len, 32, 20] {
+                    for then in [0u64, 12, 32, 48, ROOM + 32] {
+                        let (data, set_len) = (data_at(&lens, 0), |len: u64| (0x7a, 0x03, -8, len as i32));
+                        let info = |n: usize, len: u64| {
+                            let at = data_at(&lens, n);
+                            [at - 80, at - 16, len, at, at - 48, u64::MAX, 0x0100]
+                        };
+                        let mut ops: Vec<Op> = lddw(3, data).to_vec();
+                        ops.extend(write.map(|off| (0x7a, 0x03, off as i16, 7)));
+                        ops.push(set_len(len));
+                        let words = [(0, info(0, told).to_vec()), (56, info(1, 32).to_vec()), (200, vec![data_at(&lens, passed) - 80, 1]),
+                            (400, vec![data_at(&lens, 2) - 80, HEAP + 200, 1, HEAP + 300, 0])];
+                        for (at, values) in words {
+                            for (i, v) in values.into_iter().enumerate() {
+                                ops.extend([&lddw(3, HEAP + at + 8 * i as u64)[..], &lddw(4, v), &[(0x7b, 0x43, 0, 0)]].concat());
+                            }
+                        }
+                        ops.extend([&lddw(1, HEAP + 400)[..], &lddw(2, HEAP), &[(0xb7, 3, 0, 2), (0xb7, 4, 0, 0), (0xb7, 5, 0, 0)]].concat());
+                        ops.push(syscall(b"sol_invoke_signed_c"));
+                        ops.extend([&lddw(3, data)[..], &[set_len(then)], &EXIT].concat());
+                        programs.push(((passed, write, len, told, then), ops));
+                    }
+                }
+            }
+        }
+    }
+    macro_rules! run {
+        ($svm:expr) => {{
+            let mut svm = $svm;
+            svm.airdrop(&payer.pubkey(), 10 * FUNDS).unwrap();
+            svm.add_program(OTHERS, &elf(&EXIT)).unwrap();
+            let mut seen = Vec::new();
+            for (_, ops) in &programs {
+                svm.set_account(cut, account()).unwrap();
+                svm.set_account(other, account()).unwrap();
+                svm.add_program(MINE, &elf(ops)).unwrap();
+                svm.expire_blockhash();
+                let result = send!(svm, MINE, vec![&payer], metas.clone(), vec![]);
+                seen.push((result, svm.get_account(&cut).unwrap().data));
+            }
+            seen
+        }};
+    }
+    let expected = run!(agave());
+    for mode in [JitMode::OnTheFly, JitMode::Eager] {
+        let seen = run!(Jit::new().with_jit_mode(mode));
+        let wrong: Vec<_> = programs.iter().zip(&seen).zip(&expected).filter(|((_, a), b)| a != b).collect();
+        for (((case, _), seen), expected) in wrong.iter().take(9) {
+            println!("{case:?}: {:?} {:?}, on Agave {:?} {:?}", seen.0, &seen.1[..seen.1.len().min(48)], expected.0, &expected.1[..expected.1.len().min(48)]);
+        }
+        assert!(wrong.is_empty(), "{mode:?}: {} of {} differ", wrong.len(), programs.len());
+    }
+    // Both kinds have to be among them: old bytes that are gone, and that are still there.
+    let back = |p: usize, last: u8| programs.iter().zip(&expected).any(|((c, _), (r, data))| {
+        (c.0, c.1, c.2, c.4) == (p, None, 0, 32) && r.0 == "ok" && data[31] == last
+    });
+    assert!(back(0, 0) && back(1, 32));
+}
