@@ -3475,6 +3475,18 @@ private def checkBlockRceWindows (blkIdx bo sp usedBytes : Nat) (h : HelperOffse
     k := k + 1
   return foundRce
 
+/-- Where the function starts that the instruction at `pc` calls. Before sBPF v3, `parse_elf` marks calls of the
+    program's own functions with source register 1. -/
+private def calledPc (art : CompiledArtifact) (pc : Nat) : Option Nat :=
+  match Sbpf.decodeAt art.version art.sbpfText pc with
+  | .ok (.callImm tgt) => some tgt
+  | .ok (.callSyscall imm) =>
+    if (readRawWord art.sbpfText pc).any (·.src == 1) then
+      let tgt : Int := (pc : Int) + 1 + imm.toInt32.toInt
+      if tgt ≥ 0 && tgt.toNat < art.numSlots then some tgt.toNat else none
+    else none
+  | _ => none
+
 /-- Full Verified Translation Validator entry point on a parsed `CompiledArtifact`!
     Enforces ALL structural + Tier 1 (Memory & Branches/Fusions) + Tier 2 (RCE & `PureLeafSuperblock`)
     + Tier 3 (Hoisted Memory Loops & `ByteCopyPlan`) checks across real Rust-emitted x86-64 bytes! -/
@@ -3590,26 +3602,7 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
             if tgt ≥ 0 then some tgt.toNat else none
           | _ => none
       | none => none
-    let termCallTgt : Option Nat :=
-      match sbpfBlockOpt with
-      | some (sbpfArr, _) =>
-        if sbpfArr.isEmpty then none
-        else
-          let (lastPc, _, lastSbpf) := sbpfArr[sbpfArr.size - 1]!
-          match lastSbpf with
-          | .callImm tgt => some tgt
-          | .callSyscall imm =>
-            -- Pass 45B: v0..v2 `parse_elf` PC-relative tagged internal call (`src == 1`)!
-            match readRawWord art.sbpfText lastPc with
-            | some raw =>
-              if raw.opc == 0x85 && raw.src == 1 then
-                let immI : Int := if imm.toNat ≥ 2147483648 then (imm.toNat : Int) - 4294967296 else (imm.toNat : Int)
-                let tgt : Int := (lastPc : Int) + 1 + immI
-                if tgt ≥ 0 && tgt.toNat < art.numSlots then some tgt.toNat else none
-              else none
-            | none => none
-          | _ => none
-      | none => none
+    let termCallTgt : Option Nat := sbpfBlockOpt.bind fun (sbpfArr, _) => sbpfArr.back?.bind fun (pc, _, _) => calledPc art pc
 
     for (ioff, xi, ilen) in decArr do
       let nextOff := ioff + ilen
@@ -3677,15 +3670,25 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
             let _ ← checkTier1JccTerminator i bo sp blkEnd sbpfArr expectedFtPc termBranchTgt decArr bodyStart sortedBlocks art.pcOffsets
             let nSbpf := sbpfArr.size
             -- Semantic terminator certification for CALL_IMM / SYSCALL / CALL_REG / EXIT (v3 0x9d)!
-            let callTermOpt ←
+            let callGoal : CallGoal :=
+              let isExit (pc : Nat) : Bool := match Sbpf.decodeAt art.version art.sbpfText pc with | .ok .exit => true | _ => false
+              match termCallTgt, sbpfArr.back? with
+              | some pc, _ =>
+                .function pc (if isExit pc then some 1
+                  else if (calledPc art pc).any isExit && isExit (pc + 1) then some 3 else none)
+              | none, some (pc, _, .callSyscall imm) =>
+                if (readRawWord art.sbpfText pc).any (·.src == 0) then .system imm else .unknown
+              | _, _ => .unknown
+            let callOpt ←
               if nSbpf ≥ 1 then
                 let (lastPc, _, lastSbpf) := sbpfArr[nSbpf - 1]!
                 match lastSbpf with
                 | .callImm _ | .callSyscall _ | .callReg _ | .exit =>
-                  validateCallSyscallExitTerm i bo sp lastPc expectedFtPc art.stackFrameSize art.version eh lastSbpf decArr bodyStart (lookupStartPcAtOff sortedBlocks art.pcOffsets)
+                  validateCallSyscallExitTerm i bo sp lastPc expectedFtPc art.stackFrameSize art.version eh lastSbpf decArr bodyStart callGoal (lookupStartPcAtOff sortedBlocks art.pcOffsets) startsAt
                 | _ => pure none
               else pure none
-            if let some (_, tKind) := callTermOpt then
+            let callTermOpt := callOpt.map fun (pEnd, kind, _) => (pEnd, kind)
+            if let some (_, tKind, true) := callOpt then
               match tKind with
               | .internalCall => callVerified := callVerified + 1
               | .syscall      => syscallVerified := syscallVerified + 1
@@ -3700,7 +3703,7 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
             let lastSbpf := sbpfArr[nSbpf - 1]!.2.2
             let endOk : Bool :=
               match lastSbpf with
-              | .callImm _ | .callSyscall _ | .callReg _ | .exit => callTermOpt.isSome
+              | .callImm _ | .callSyscall _ | .callReg _ | .exit => callOpt.any (·.2.2)
               | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ =>
                 jccEndMatches lastSbpf termBranchTgt expectedFtPc blkEnd bodyStart decArr startsAt
               | .ja _ => termBranchTgt.any goesOn

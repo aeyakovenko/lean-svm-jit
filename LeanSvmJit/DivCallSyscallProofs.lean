@@ -1361,11 +1361,12 @@ def matchExtAluInsn (sb : Sbpf.Insn) (decArr : Array DecItem) (xi endIdx : Nat) 
   | _ => none
 
 /-- Strip optional trailing `jmpRel32` transferring to `expectedNextPc` (if present at `endIdx - 1`).
+    Also returns whether the code is known to go on at `expectedNextPc`, by this jump or behind `endIdx`.
     Throws `ERR_CFG_TARGET` if the trailing `jmpRel32` targets the wrong sBPF PC! -/
 private def stripTrailingTransfer (blkIdx bo sp : Nat) (decArr : Array DecItem)
     (bodyStart endIdx expectedNextPc : Nat)
-    (lookupPcAtOff : Nat → Option Nat) : Except String Nat := do
-  if endIdx == 0 then return 0
+    (lookupPcAtOff : Nat → Option Nat) (startsAt : Nat → Nat → Bool) : Except String (Nat × Bool) := do
+  if endIdx == 0 then return (0, false)
   let (jOff, ji, jLen) := decArr[endIdx - 1]!
   if jOff ≥ bodyStart then
     match ji with
@@ -1374,18 +1375,30 @@ private def stripTrailingTransfer (blkIdx bo sp : Nat) (decArr : Array DecItem)
       if tgt < 0 then
         throw s!"ERR_CFG_TARGET: block[{blkIdx}] bo={bo} sp={sp} off={jOff} trailing jmp target={tgt} < 0"
       if let some tpc := lookupPcAtOff tgt.toNat then
-        if tpc != expectedNextPc then
+        if tpc != expectedNextPc && !startsAt expectedNextPc tgt.toNat then
           throw s!"ERR_CFG_TARGET: block[{blkIdx}] bo={bo} sp={sp} off={jOff} post-call jmp targets sp={tpc}, expected next_pc={expectedNextPc}"
-      return endIdx - 1
-    | _ => return endIdx
+      return (endIdx - 1, startsAt expectedNextPc tgt.toNat)
+    | _ => return (endIdx, startsAt expectedNextPc (jOff + jLen))
   else
-    return endIdx
+    return (endIdx, false)
+
+/-- What the program calls. -/
+inductive CallGoal where
+  /-- The function at `pc`. `emptyCost`: the instructions it runs if it does nothing: 1 for only an `exit`, 3 if it calls
+      such a function and returns. -/
+  | function (pc : Nat) (emptyCost : Option Nat)
+  /-- The system call with this hash. -/
+  | system (hash : UInt32)
+  /-- The program does not say it in a way that this validator reads. -/
+  | unknown
+  deriving BEq
 
 /-- Validate a trailing **Syscall** sequence ending at `tEnd` (`movabs rax, payload; mov ecx, lastPc;
-    call LBL_SYSCALL_HELPER`), returning the prefix end index `bodyEndIdx`.
+    call LBL_SYSCALL_HELPER`), returning the prefix end index `bodyEndIdx` and whether `rax` has the hash of `goal`.
+    Code for an engine that puts the address of the system call there is matched, but not known to be right.
     Throws `ERR_SYSCALL_ABI` if `ecx != lastPc` or the `call` does not target `LBL_SYSCALL_HELPER`! -/
-private def matchSyscallTerm (blkIdx bo sp lastPc : Nat) (eh : ExtHelperOffsets)
-    (decArr : Array DecItem) (bodyStart tEnd : Nat) : Except String (Option Nat) := do
+private def matchSyscallTerm (blkIdx bo sp lastPc : Nat) (goal : CallGoal) (eh : ExtHelperOffsets)
+    (decArr : Array DecItem) (bodyStart tEnd : Nat) : Except String (Option (Nat × Bool)) := do
   if tEnd < 3 then return none
   let (cOff, ci, cLen) := decArr[tEnd - 1]!
   let (pOff, pi, _) := decArr[tEnd - 2]!
@@ -1394,6 +1407,11 @@ private def matchSyscallTerm (blkIdx bo sp lastPc : Nat) (eh : ExtHelperOffsets)
   let isRaxPayload : ProdInsn → Bool
     | .movImm64 .rax _ | .movImm32 .rax _ | .xorRR32 .rax .rax => true
     | _ => false
+  let isGoal : Bool := match goal, mi with
+    | .system hash, .movImm64 .rax v => v == hash.toUInt64
+    | .system hash, .movImm32 .rax v => v == hash
+    | .system hash, .xorRR32 .rax .rax => hash == 0
+    | _, _ => false
   match pi, ci with
   | .movImm32 .rcx passedPc, .callRel32 rel
   | .movImm32 .rdx passedPc, .callRel32 rel =>
@@ -1405,7 +1423,7 @@ private def matchSyscallTerm (blkIdx bo sp lastPc : Nat) (eh : ExtHelperOffsets)
       throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} off={cOff} syscall call target {(cOff + cLen : Int) + rel.toInt} != LBL_SYSCALL_HELPER ({eh.syscall})"
     if passedPc.toNat != lastPc then
       throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} off={pOff} syscall passed pc={passedPc.toNat} != expected pc={lastPc}"
-    return some (tEnd - 3)
+    return some (tEnd - 3, isGoal)
   | .xorRR32 .rcx .rcx, .callRel32 rel
   | .xorRR32 .rdx .rdx, .callRel32 rel =>
     if !isRaxPayload mi then
@@ -1416,23 +1434,32 @@ private def matchSyscallTerm (blkIdx bo sp lastPc : Nat) (eh : ExtHelperOffsets)
       throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} off={cOff} syscall call target {(cOff + cLen : Int) + rel.toInt} != LBL_SYSCALL_HELPER ({eh.syscall})"
     if lastPc != 0 then
       throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} off={pOff} syscall passed pc=0 != expected pc={lastPc}"
-    return some (tEnd - 3)
+    return some (tEnd - 3, isGoal)
   | _, .callRel32 rel =>
     if eh.syscall != 0 && callTargetsHelper cOff cLen rel eh.syscall then
       throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} off={cOff} call to LBL_SYSCALL_HELPER missing mov edx/ecx, {lastPc} setup"
     return none
   | _, _ => return none
 
-/-- Validate a trailing **Internal Call** sequence ending at `tEnd` (`lastPc` with optional
-    static target `expectedTgt?`):
+/-- Validate a trailing **Internal Call** sequence ending at `tEnd` (`lastPc` with the
+    target `goal`). Also returns whether the code is known to call that target:
     - Pattern A: inline noop/thunk (`lea rcx, [r15+limit]; cmp [r15+3376], rcx; jae cold; sub [r15], 1|3; js cold`)
     - Pattern B: wrapper-side fast call (`mov eax, lastPc+1; call targetPc`)
     - Pattern C: push-frame call (`mov eax, lastPc+1; call LBL_PUSH_*; call targetPc`)
     - Pattern D: out-of-bounds/unsupported trap (`mov eax, lastPc; jmp LBL_TRAP_*`)
     Throws `ERR_CALL_RETPC` or `ERR_CALL_TARGET` on mismatch! -/
-private def matchInternalCallTerm (blkIdx bo sp lastPc : Nat) (expectedTgt? : Option Nat)
+private def matchInternalCallTerm (blkIdx bo sp lastPc : Nat) (goal : CallGoal)
     (eh : ExtHelperOffsets) (decArr : Array DecItem) (bodyStart tEnd : Nat)
-    (lookupPcAtOff : Nat → Option Nat) : Except String (Option Nat) := do
+    (lookupPcAtOff : Nat → Option Nat) (startsAt : Nat → Nat → Bool) :
+    Except String (Option (Nat × Bool)) := do
+  let reaches (off : Nat) : Bool := match goal with
+    | .function pc _ => startsAt pc off
+    | _ => false
+  -- What stands for the call of a function that does nothing. One that calls another needs room for one more frame.
+  let isNoop (thresh cuCost : Int32) : Bool := match goal with
+    | .function _ (some 1) => cuCost == 1 && thresh == 0
+    | .function _ (some 3) => cuCost == 3 && thresh == -48
+    | _ => false
   -- Pattern A (Pass 25A): 4-insn inline noop/thunk (`cmp [r15+3376], 0|-48; jge cold; sub [r15], 1|3; js cold`)
   if tEnd ≥ 4 then
     let (o0, i0, _) := decArr[tEnd - 4]!
@@ -1441,7 +1468,7 @@ private def matchInternalCallTerm (blkIdx bo sp lastPc : Nat) (expectedTgt? : Op
       | .cmpMemImm64 .r15 3376 thresh, .jccRel32 .ge _,
         .subMemImm64 .r15 0 cuCost, .jccRel32 .s _ =>
         if (thresh == 0 || thresh == -48) && (cuCost == 1 || cuCost == 3) then
-          return some (tEnd - 4)
+          return some (tEnd - 4, isNoop thresh cuCost)
       | _, _, _, _ => pure ()
   -- Pattern A (legacy): inline noop/thunk fast path (5 insns)
   if tEnd ≥ 5 then
@@ -1451,7 +1478,7 @@ private def matchInternalCallTerm (blkIdx bo sp lastPc : Nat) (expectedTgt? : Op
       | .leaDisp64 .rcx .r15 _, .cmpMemRR64 .r15 3376 .rcx, .jccRel32 .ae _,
         .subMemImm64 .r15 0 cuCost, .jccRel32 .s _ =>
         if cuCost == 1 || cuCost == 3 then
-          return some (tEnd - 5)
+          return some (tEnd - 5, false)
       | _, _, _, _, _ => pure ()
   -- Pattern C: `mov eax, (lastPc+1)` OR `movabs rax, (lastPc+1) | FRAME_TAG`; `call LBL_PUSH_*; call targetPc` (3 insns)
   if tEnd ≥ 3 then
@@ -1486,11 +1513,11 @@ private def matchInternalCallTerm (blkIdx bo sp lastPc : Nat) (expectedTgt? : Op
           let tgtByte : Int := (cOff + cLen : Int) + tgtRel.toInt
           if tgtByte < 0 then
             throw s!"ERR_CALL_TARGET: block[{blkIdx}] bo={bo} sp={sp} off={cOff} negative call target {tgtByte}"
-          if let some expTgt := expectedTgt? then
+          if let .function expTgt _ := goal then
             if let some actualPc := lookupPcAtOff tgtByte.toNat then
-              if actualPc != expTgt then
+              if !reaches tgtByte.toNat then
                 throw s!"ERR_CALL_TARGET: block[{blkIdx}] bo={bo} sp={sp} off={cOff} call targets pc={actualPc} != expected pc={expTgt}"
-          return some (tEnd - 3)
+          return some (tEnd - 3, reaches tgtByte.toNat)
   -- Pattern B: wrapper fast call `mov eax, (lastPc+1); call targetPc` (2 insns)
   -- or max_call_depth==1 `mov eax, (lastPc+1); call LBL_PUSH_*` (2 insns)
   if tEnd ≥ 2 then
@@ -1505,15 +1532,15 @@ private def matchInternalCallTerm (blkIdx bo sp lastPc : Nat) (expectedTgt? : Op
         if tgtByte < 0 then
           throw s!"ERR_CALL_TARGET: block[{blkIdx}] bo={bo} sp={sp} off={cOff} negative call target {tgtByte}"
         if !callTargetsAnyPushHelper cOff cLen tgtRel eh then
-          if let some expTgt := expectedTgt? then
+          if let .function expTgt _ := goal then
             if let some actualPc := lookupPcAtOff tgtByte.toNat then
-              if actualPc != expTgt then
+              if !reaches tgtByte.toNat then
                 throw s!"ERR_CALL_TARGET: block[{blkIdx}] bo={bo} sp={sp} off={cOff} fast call targets pc={actualPc} != expected pc={expTgt}"
-        return some (tEnd - 2)
+        return some (tEnd - 2, reaches tgtByte.toNat)
       | .movImm32 .rax trapPc, .jmpRel32 trapRel =>
         if (eh.trapCallOutside != 0 && callTargetsHelper cOff cLen trapRel eh.trapCallOutside) ||
            (eh.trapUnsupported != 0 && callTargetsHelper cOff cLen trapRel eh.trapUnsupported) then
-          if trapPc.toNat == lastPc then return some (tEnd - 2)
+          if trapPc.toNat == lastPc then return some (tEnd - 2, false)
       | _, _ => pure ()
   -- Pattern C-trap: `mov eax, lastPc+1; call LBL_PUSH_*; mov eax, lastPc; jmp LBL_TRAP_CALL_OUTSIDE` (4 insns)
   if tEnd ≥ 4 then
@@ -1526,7 +1553,7 @@ private def matchInternalCallTerm (blkIdx bo sp lastPc : Nat) (expectedTgt? : Op
       | .movImm32 .rax retPc, .callRel32 pushRel, .movImm32 .rax _, .jmpRel32 trapRel =>
         if retPc.toNat == lastPc + 1 && callTargetsAnyPushHelper o1 l1 pushRel eh &&
            (eh.trapCallOutside == 0 || callTargetsHelper o3 l3 trapRel eh.trapCallOutside) then
-          return some (tEnd - 4)
+          return some (tEnd - 4, false)
       | _, _, _, _ => pure ()
   return none
 
@@ -1707,41 +1734,41 @@ private def hotTermEndIdx (decArr : Array DecItem) (bodyStart : Nat) : Nat := Id
 
 /-- Unified certified terminator validator for `.callImm`, `.callSyscall`, `.callReg`, `.exit`.
     Returns `some (prefixEndIdx, termKind)` when the trailing terminator is semantically
-    certified; throws a specific `ERR_CALL_*` / `ERR_SYSCALL_ABI` / `ERR_EXIT_EPILOGUE`
+    certified, and whether the code is known to do what `goal` says and to go on behind it; throws a specific `ERR_CALL_*` / `ERR_SYSCALL_ABI` / `ERR_EXIT_EPILOGUE`
     error on any ABI, return-PC, target, or epilogue violation! -/
 def validateCallSyscallExitTerm (blkIdx bo sp lastPc expectedFtPc stackFrameSize : Nat)
     (ver : Sbpf.Version) (eh : ExtHelperOffsets) (termInsn : Sbpf.Insn)
     (decArr : Array DecItem) (bodyStart : Nat)
-    (lookupPcAtOff : Nat → Option Nat) :
-    Except String (Option (Nat × ValidatedTermKind)) := do
+    (goal : CallGoal) (lookupPcAtOff : Nat → Option Nat) (startsAt : Nat → Nat → Bool) :
+    Except String (Option (Nat × ValidatedTermKind × Bool)) := do
   let n := hotTermEndIdx decArr bodyStart
   match termInsn with
   | .exit =>
     match ← validateExitEpilogue blkIdx bo sp lastPc stackFrameSize ver eh decArr bodyStart n with
-    | some (pEnd, proto) => return some (pEnd, .exit proto)
+    | some (pEnd, proto) => return some (pEnd, .exit proto, true)
     | none => return none
-  | .callImm tgt =>
-    let tEnd ← stripTrailingTransfer blkIdx bo sp decArr bodyStart n expectedFtPc lookupPcAtOff
-    match ← matchInternalCallTerm blkIdx bo sp lastPc (some tgt) eh decArr bodyStart tEnd lookupPcAtOff with
-    | some pEnd => return some (pEnd, .internalCall)
+  | .callImm _ =>
+    let (tEnd, goesOn) ← stripTrailingTransfer blkIdx bo sp decArr bodyStart n expectedFtPc lookupPcAtOff startsAt
+    match ← matchInternalCallTerm blkIdx bo sp lastPc goal eh decArr bodyStart tEnd lookupPcAtOff startsAt with
+    | some (pEnd, known) => return some (pEnd, .internalCall, known && goesOn)
     | none => return none
   | .callSyscall _ =>
-    let tEnd ← stripTrailingTransfer blkIdx bo sp decArr bodyStart n expectedFtPc lookupPcAtOff
-    match ← matchSyscallTerm blkIdx bo sp lastPc eh decArr bodyStart tEnd with
-    | some pEnd => return some (pEnd, .syscall)
+    let (tEnd, goesOn) ← stripTrailingTransfer blkIdx bo sp decArr bodyStart n expectedFtPc lookupPcAtOff startsAt
+    match ← matchSyscallTerm blkIdx bo sp lastPc goal eh decArr bodyStart tEnd with
+    | some (pEnd, known) => return some (pEnd, .syscall, known && goesOn)
     | none =>
       if ver.staticSyscalls then
         -- In sBPF V3+, `src == 0` MUST be an external syscall (never an internal call).
         throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} staticSyscalls v3 syscall did not emit LBL_SYSCALL_HELPER sequence"
       else
         -- In sBPF V0..V2, `0x85 src=0` may be a relocated internal function call.
-        match ← matchInternalCallTerm blkIdx bo sp lastPc none eh decArr bodyStart tEnd lookupPcAtOff with
-        | some pEnd => return some (pEnd, .internalCall)
+        match ← matchInternalCallTerm blkIdx bo sp lastPc goal eh decArr bodyStart tEnd lookupPcAtOff startsAt with
+        | some (pEnd, known) => return some (pEnd, .internalCall, known && goesOn)
         | none => return none
   | .callReg r =>
-    let tEnd ← stripTrailingTransfer blkIdx bo sp decArr bodyStart n expectedFtPc lookupPcAtOff
+    let (tEnd, goesOn) ← stripTrailingTransfer blkIdx bo sp decArr bodyStart n expectedFtPc lookupPcAtOff startsAt
     match ← matchCallRegTerm blkIdx bo sp lastPc r eh decArr bodyStart tEnd with
-    | some pEnd => return some (pEnd, .callReg)
+    | some pEnd => return some (pEnd, .callReg, goesOn)
     | none => return none
   | _ => return none
 
