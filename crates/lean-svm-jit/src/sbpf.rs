@@ -420,37 +420,39 @@ pub fn decode_at(ver: Version, text: &[u8], pc: usize) -> Result<Insn, VerifyErr
             } else if ver.callx_uses_src() {
                 w.src
             } else {
-                (w.imm & 0xFF) as u8
+                u8::try_from(w.imm).map_err(|_| VerifyError::InvalidRegister(pc, u8::MAX))?
             };
             Ok(Insn::CallReg { reg: r })
         }
-        0x95 | 0x9d => Ok(Insn::Exit),
+        0x95 => Ok(Insn::Exit),
         _ => bad(),
     }
 }
 
+/// Solana's `check_registers`: both register fields of every instruction count, whether it uses them or not.
+/// `r10` may be `dst` only where a store takes its address from it, or where v1 and v2 move the stack frame.
+fn check_registers(ver: Version, pc: usize, w: RawWord, insn: Insn) -> Result<(), VerifyError> {
+    if w.src > 10 {
+        return Err(VerifyError::InvalidRegister(pc, w.src));
+    }
+    match w.dst {
+        0..=9 => Ok(()),
+        10 => match insn {
+            Insn::Stx { .. } | Insn::StImm { .. } => Ok(()),
+            Insn::Alu64Imm { op: AluOp::Add, .. } if ver.manual_stack_frame_bump() => Ok(()),
+            _ => Err(VerifyError::WriteToR10(pc)),
+        },
+        r => Err(VerifyError::InvalidRegister(pc, r)),
+    }
+}
+
+/// What an instruction asks for besides its registers (`check_registers`).
 fn check_insn_static(
     ver: Version,
     pc: usize,
     num_insns: usize,
     insn: Insn,
 ) -> Result<(), VerifyError> {
-    let check_src = |r: u8| {
-        if r > 10 {
-            Err(VerifyError::InvalidRegister(pc, r))
-        } else {
-            Ok(())
-        }
-    };
-    let check_dst_write = |r: u8| {
-        if r > 10 {
-            Err(VerifyError::InvalidRegister(pc, r))
-        } else if r == 10 {
-            Err(VerifyError::WriteToR10(pc))
-        } else {
-            Ok(())
-        }
-    };
     let check_shift = |imm: i32, bits: i32| {
         if imm < 0 || imm >= bits {
             Err(VerifyError::ShiftOverflowImm(pc, imm))
@@ -475,12 +477,8 @@ fn check_insn_static(
     };
     match insn {
         Insn::Alu64Imm { op, dst, imm } => {
-            if dst == 10 && op == AluOp::Add && ver.manual_stack_frame_bump() {
-                if imm % 64 != 0 {
-                    return Err(VerifyError::UnalignedStackBump(pc, imm));
-                }
-            } else {
-                check_dst_write(dst)?;
+            if dst == 10 && op == AluOp::Add && ver.manual_stack_frame_bump() && imm % 64 != 0 {
+                return Err(VerifyError::UnalignedStackBump(pc, imm));
             }
             match op {
                 AluOp::Div | AluOp::Mod | AluOp::Sdiv | AluOp::Smod => check_div_imm(imm)?,
@@ -488,49 +486,29 @@ fn check_insn_static(
                 _ => {}
             }
         }
-        Insn::Alu64Reg { dst, src, .. } | Insn::Alu32Reg { dst, src, .. } => {
-            check_dst_write(dst)?;
-            check_src(src)?;
-        }
-        Insn::Alu32Imm { op, dst, imm } => {
-            check_dst_write(dst)?;
+        Insn::Alu32Imm { op, imm, .. } => {
             match op {
                 AluOp::Div | AluOp::Mod | AluOp::Sdiv | AluOp::Smod => check_div_imm(imm)?,
                 AluOp::Lsh | AluOp::Rsh | AluOp::Arsh => check_shift(imm, 32)?,
                 _ => {}
             }
         }
-        Insn::Endian { dst, .. } | Insn::Lddw { dst, .. } => check_dst_write(dst)?,
-        Insn::Ldx { dst, src, .. } => {
-            check_dst_write(dst)?;
-            check_src(src)?;
-        }
-        Insn::Stx { dst, src, .. } => {
-            check_src(dst)?;
-            check_src(src)?;
-        }
-        Insn::StImm { dst, .. } => check_src(dst)?,
-        Insn::Ja { off } => check_jmp(off)?,
-        Insn::Jcc64Imm { dst, off, .. } | Insn::Jcc32Imm { dst, off, .. } => {
-            check_src(dst)?;
-            check_jmp(off)?;
-        }
-        Insn::Jcc64Reg { dst, src, off, .. } | Insn::Jcc32Reg { dst, src, off, .. } => {
-            check_src(dst)?;
-            check_src(src)?;
-            check_jmp(off)?;
-        }
+        Insn::Ja { off }
+        | Insn::Jcc64Imm { off, .. }
+        | Insn::Jcc64Reg { off, .. }
+        | Insn::Jcc32Imm { off, .. }
+        | Insn::Jcc32Reg { off, .. } => check_jmp(off)?,
         Insn::CallImm { target_pc } => {
             if target_pc >= num_insns {
                 return Err(VerifyError::CallOutOfBounds(pc, target_pc as isize));
             }
         }
-        Insn::CallSyscall { .. } | Insn::Exit => {}
         Insn::CallReg { reg } => {
             if reg >= 10 {
                 return Err(VerifyError::InvalidRegister(pc, reg));
             }
         }
+        _ => {}
     }
     Ok(())
 }
@@ -573,6 +551,8 @@ pub fn verify_program(
     let mut pc = 0usize;
     while pc < num_slots {
         let insn = decode_at(ver, text, pc)?;
+        let word = read_raw_word(text, pc).ok_or(VerifyError::InvalidOpcode(pc, 0))?;
+        check_registers(ver, pc, word, insn)?;
         check_insn_static(ver, pc, num_slots, insn)?;
         insns[pc] = Some(insn);
         pc += insn.slots();
