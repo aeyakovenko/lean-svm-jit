@@ -23,5 +23,6 @@ import LeanSvmJit.DivCallSyscallProofs
 import LeanSvmJit.TranslationValidator
 import LeanSvmJit.WholeProgramSoundness
 import LeanSvmJit.LazyArenaConcurrency
+import LeanSvmJit.LazyArenaFlag
 import LeanSvmJit.SvmStepEquiv
 import LeanSvmJit.CleanRoomPddProofs

@@ -8,6 +8,9 @@
   pre-fix `3539e8f4` protocol (unlock-before-`fetch_add`, unconditional backpatch)
   was unsafe.
 
+  Since then a warm start takes no lock. `LazyArenaFlag` has the protocol that runs today, without
+  offsets and batches; what this file says about those is about `b29f95b`.
+
   Main verified theorems (zero `sorry`, strictly standard Lean axioms):
   1. `no_use_after_reset`: For every reachable state and every thread `t`
      executing or in fault lookup at `(g, off)`, `g = s.gen` and `0 < off < s.usedBytes`.
