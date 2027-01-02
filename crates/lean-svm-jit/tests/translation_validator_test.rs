@@ -299,13 +299,12 @@ fn validator_accepts_real_mainnet_pinocchio_token_and_pump_jup_elfs() {
         let elf_bytes = std::fs::read(&ptoken_path).expect("read pinocchio_token_program.so");
         let loaded = parse_elf(&elf_bytes).expect("parse pinocchio_token_program.so");
         let cfg = cfg_for(loaded.version);
-        let prog = SbpfCompiledProgram::compile_with_mode(
+        let prog = SbpfCompiledProgram::compile_borrowed_tagged_calls(
             cfg,
             &loaded.text,
             loaded.entry_pc,
             false,
             &|_| true,
-            &|_| None,
         )
         .expect("compile pinocchio_token_program.so eager");
         let art = prog
@@ -350,13 +349,12 @@ fn validator_accepts_real_mainnet_pinocchio_token_and_pump_jup_elfs() {
                 max_call_depth: 64,
                 validate_on_compile: false,
             };
-            let prog = SbpfCompiledProgram::compile_with_mode(
+            let prog = SbpfCompiledProgram::compile_borrowed_tagged_calls(
                 cfg,
                 &loaded.text,
                 loaded.entry_pc,
                 false,
                 &|_| true,
-                &|_| None,
             )
             .expect("compile mainnet ELF");
             let art = prog
@@ -392,13 +390,12 @@ fn validator_accepts_real_mainnet_lazy_arena_execution() {
             max_call_depth: 64,
             validate_on_compile: false,
         };
-        let prog = SbpfCompiledProgram::compile_with_mode(
+        let prog = SbpfCompiledProgram::compile_borrowed_tagged_calls(
             cfg,
             &loaded.text,
             loaded.entry_pc,
             true, // LazyArena mode!
             &|_| true,
-            &|_| None,
         )
         .expect("compile mainnet ELF lazy");
         // Execute once with mapped rodata/stack/heap/input so `lazy_compile_cb` compiles
@@ -1051,7 +1048,7 @@ fn negative_mutation_9_tier2_pure_leaf_superblock_wrong_cu() {
         max_call_depth: 64,
         validate_on_compile: false,
     };
-    let prog = SbpfCompiledProgram::compile_with_mode(cfg, &loaded.text, loaded.entry_pc, false, &|_| true, &|_| None)
+    let prog = SbpfCompiledProgram::compile_borrowed_tagged_calls(cfg, &loaded.text, loaded.entry_pc, false, &|_| true)
         .expect("compile jup6 elf#3");
     let art = prog.export_validation_artifact(&loaded.text).expect("export");
     let (ok0, stdout0, err0) = run_lean_validator(&art);
@@ -1620,13 +1617,12 @@ fn runtime_validator_eager_synthetic_and_mainnet_pump_jup() {
         max_call_depth: 64,
         validate_on_compile: true,
     };
-    let prog_pt = SbpfCompiledProgram::compile_with_mode(
+    let prog_pt = SbpfCompiledProgram::compile_borrowed_tagged_calls(
         cfg_pt,
         &loaded_pt.text,
         loaded_pt.entry_pc,
         false,
         &|_| true,
-        &|_| None,
     )
     .expect("eager compile pinocchio with runtime validation");
     let rep_pt = prog_pt
@@ -1669,13 +1665,12 @@ fn runtime_validator_eager_synthetic_and_mainnet_pump_jup() {
                 max_call_depth: 64,
                 validate_on_compile: true,
             };
-            let prog = SbpfCompiledProgram::compile_with_mode(
+            let prog = SbpfCompiledProgram::compile_borrowed_tagged_calls(
                 cfg,
                 &loaded.text,
                 loaded.entry_pc,
                 false,
                 &|_| true,
-                &|_| None,
             )
             .unwrap_or_else(|e| panic!("runtime validator rejected {fixture_name}#{pi}: {e:?}"));
             let rep = prog
@@ -1738,13 +1733,12 @@ fn runtime_validator_lazy_synthetic_and_mainnet_pump_jup() {
             max_call_depth: 64,
             validate_on_compile: true,
         };
-        let prog = SbpfCompiledProgram::compile_with_mode(
+        let prog = SbpfCompiledProgram::compile_borrowed_tagged_calls(
             cfg,
             &loaded.text,
             loaded.entry_pc,
             true,
             &|_| true,
-            &|_| None,
         )
         .expect("compile lazy mainnet ELF");
         let mut rodata = loaded.rodata.clone();
@@ -2132,9 +2126,14 @@ fn strict_mode_fail_closed_and_div_polarity_guards() {
 
 /// Whether strict mode accepts the code of `compiled` for the program `claimed`.
 fn strict_accepts(compiled: &[[u8; 8]], claimed: &[[u8; 8]]) -> bool {
+    strict_accepts_in(Version::V0, compiled, claimed)
+}
+
+/// `strict_accepts` for a version of sBPF. The system calls are 0, 1 and 2.
+fn strict_accepts_in(version: Version, compiled: &[[u8; 8]], claimed: &[[u8; 8]]) -> bool {
     let hex = |text: &[u8]| text.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let text = assemble(compiled);
-    let program = SbpfCompiledProgram::compile_with_mode(cfg_for(Version::V0), &text, 0, false, &|_| false, &|_| None).unwrap();
+    let program = SbpfCompiledProgram::compile_borrowed_tagged_calls(cfg_for(version), &text, 0, false, &|hash| hash <= 2).unwrap();
     let artifact = program.export_validation_artifact(&text).unwrap();
     assert!(artifact.contains(&hex(&text)));
     let mut child = Command::new(find_validator_bin())
@@ -2192,6 +2191,34 @@ fn strict_mode_refuses_code_for_another_address_register_or_target() {
             let mut claimed = program.clone();
             claimed[1] = other;
             assert!(!strict_accepts(&program, &claimed), "{program:x?} is accepted for {claimed:x?}");
+        }
+    }
+}
+
+/// The same with calls: of another function, of a function that does nothing, of a system call, of another system call.
+#[test]
+fn strict_mode_refuses_code_that_calls_something_else() {
+    for (version, exit) in [(Version::V0, insn(0x95, 0, 0, 0, 0)), (Version::V3, insn(0x9d, 0, 0, 0, 0))] {
+        let call = |pc: i32, to: i32| insn(0x85, 0, 1, 0, to - pc - 1);
+        let system = |number| insn(0x85, 0, 0, 0, number);
+        let store = |offset| insn(0x7b, 1, 2, offset, 0);
+        let add = |register| insn(0x07, register, 0, 0, 1);
+        let program = |first| {
+            let functions = [
+                &[add(3), first, call(2, 7), call(3, 9), call(4, 11), call(5, 12), exit][..],
+                &[store(0), exit], // 7
+                &[store(8), exit], // 9
+                &[exit],           // 11: does nothing
+                &[call(12, 11), exit], // 12: calls it
+            ];
+            functions.concat()
+        };
+        let calls = [call(1, 7), call(1, 9), call(1, 11), call(1, 12), system(0), system(1), system(2)];
+        for made in calls {
+            for claimed in calls {
+                let accepted = strict_accepts_in(version, &program(made), &program(claimed));
+                assert_eq!(accepted, made == claimed, "{version:?}: the code does {made:x?}, the program says {claimed:x?}");
+            }
         }
     }
 }
